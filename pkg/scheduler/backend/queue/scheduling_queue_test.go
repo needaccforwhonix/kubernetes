@@ -38,6 +38,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
 	"k8s.io/klog/v2"
 	"k8s.io/ktesting"
@@ -65,7 +66,7 @@ const queueIncomingEntitiesMetricMetadata = `
 `
 
 const queuedEntitiesMetricMetadata = `
-	# HELP scheduler_queued_entities [ALPHA] Number of queued scheduling entities ('pod', 'podgroup', or 'compositepodgroup'; 'pod' stands for individual pods that are not members of any podgroup) by the queue type. 'active' means number of entities in activeQ; 'backoff' means number of entities in backoffQ; 'unschedulable' means number of entities in unschedulableEntities that the scheduler attempted to schedule and failed; 'gated' is the number of unschedulable entities that the scheduler never attempted to schedule because they are gated.
+	# HELP scheduler_queued_entities [ALPHA] Number of queued scheduling entities ('pod', 'podgroup', or 'compositepodgroup'; 'pod' stands for individual pods that are not members of any podgroup) by the queue type and operation ('initial_placement' or 'pod_resize'). 'active' means number of entities in activeQ; 'backoff' means number of entities in backoffQ; 'unschedulable' means number of entities in unschedulableEntities that the scheduler attempted to schedule and failed; 'gated' is the number of unschedulable entities that the scheduler never attempted to schedule because they are gated.
 	# TYPE scheduler_queued_entities gauge
 `
 
@@ -105,7 +106,7 @@ var (
 
 	nominatorCmpOpts = []cmp.Option{
 		cmp.AllowUnexported(nominator{}, podRef{}),
-		cmpopts.IgnoreFields(nominator{}, "podLister", "nLock"),
+		cmpopts.IgnoreFields(nominator{}, "podLister", "nLock", "draPreemption", "genericWorkload", "changes"),
 	}
 
 	queueHintReturnQueue = func(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
@@ -1851,6 +1852,111 @@ func TestPriorityQueue_Update(t *testing.T) {
 	}
 }
 
+// TestPriorityQueue_UpdateWithMultipleEvents ensures that a Pod update producing several events
+// leaves the Pod in exactly one queue, chosen by the strongest queueing hint among those events.
+func TestPriorityQueue_UpdateWithMultipleEvents(t *testing.T) {
+	const (
+		unschedulablePlugin = "unschedulablePlugin"
+		pendingPlugin       = "pendingPlugin"
+	)
+	// PodSchedulingPropertiesChange reports the label change before the toleration change.
+	labelEvent := fwk.ClusterEvent{Resource: fwk.TargetPod, ActionType: fwk.UpdatePodLabel}
+	tolerationEvent := fwk.ClusterEvent{Resource: fwk.TargetPod, ActionType: fwk.UpdatePodToleration}
+
+	hint := func(plugin string, fn fwk.QueueingHintFn) []*QueueingHintFunction {
+		return []*QueueingHintFunction{{PluginName: plugin, QueueingHintFn: fn}}
+	}
+
+	tests := []struct {
+		name            string
+		queueingHintMap QueueingHintMap
+		pendingPlugins  sets.Set[string]
+		wantQ           string
+	}{
+		{
+			name: "no event makes the pod schedulable",
+			queueingHintMap: QueueingHintMap{
+				labelEvent:      hint(unschedulablePlugin, queueHintReturnSkip),
+				tolerationEvent: hint(unschedulablePlugin, queueHintReturnSkip),
+			},
+			wantQ: unschedulableQ,
+		},
+		{
+			name: "only the second event makes the pod schedulable",
+			queueingHintMap: QueueingHintMap{
+				labelEvent:      hint(unschedulablePlugin, queueHintReturnSkip),
+				tolerationEvent: hint(unschedulablePlugin, queueHintReturnQueue),
+			},
+			wantQ: backoffQ,
+		},
+		{
+			name: "only the first event makes the pod schedulable",
+			queueingHintMap: QueueingHintMap{
+				labelEvent:      hint(unschedulablePlugin, queueHintReturnQueue),
+				tolerationEvent: hint(unschedulablePlugin, queueHintReturnSkip),
+			},
+			wantQ: backoffQ,
+		},
+		{
+			name: "the first event requeues after backoff and the second one requeues immediately",
+			queueingHintMap: QueueingHintMap{
+				labelEvent:      hint(unschedulablePlugin, queueHintReturnQueue),
+				tolerationEvent: hint(pendingPlugin, queueHintReturnQueue),
+			},
+			pendingPlugins: sets.New(pendingPlugin),
+			wantQ:          activeQ,
+		},
+	}
+
+	for _, tt := range tests {
+		for _, popFromBackoffQEnabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s popFromBackoffQEnabled(%v)", tt.name, popFromBackoffQEnabled), func(t *testing.T) {
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SchedulerPopFromBackoffQ, popFromBackoffQEnabled)
+				tCtx := ktesting.Init(t)
+				logger := klog.FromContext(tCtx)
+
+				pod := st.MakePod().Name("pod").Namespace("ns").UID("pod").Obj()
+				// The clock never advances, so the pod is still backing off when it's updated.
+				c := testingclock.NewFakeClock(time.Now())
+				q := NewTestQueueWithObjects(tCtx, newDefaultQueueSort(), []runtime.Object{pod}, WithClock(c), WithQueueingHintMapPerProfile(QueueingHintMapPerProfile{"": tt.queueingHintMap}))
+
+				q.Add(tCtx, pod)
+				entity, err := q.Pop(logger)
+				if err != nil {
+					t.Fatalf("Pop failed: %v", err)
+				}
+				pInfo := entity.(*framework.QueuedPodInfo)
+				pInfo.UnschedulablePlugins = sets.New(unschedulablePlugin)
+				pInfo.PendingPlugins = tt.pendingPlugins
+				if err := q.AddUnschedulablePodIfNotPresent(tCtx, pInfo, q.SchedulingCycle()); err != nil {
+					t.Fatalf("AddUnschedulablePodIfNotPresent failed: %v", err)
+				}
+				lookup := newQueuedPodInfoForLookup(pod)
+				if q.unschedulableEntities.get(lookup) == nil {
+					t.Fatalf("Expected pod %s to be in unschedulableEntities before the update", pod.Name)
+				}
+
+				newPod := st.MakePod().Name("pod").Namespace("ns").UID("pod").Label("foo", "bar").Toleration("foo").Obj()
+				q.Update(tCtx, pod, newPod)
+
+				var gotQs []string
+				if q.activeQ.has(lookup) {
+					gotQs = append(gotQs, activeQ)
+				}
+				if q.backoffQ.has(lookup) {
+					gotQs = append(gotQs, backoffQ)
+				}
+				if q.unschedulableEntities.get(lookup) != nil {
+					gotQs = append(gotQs, unschedulableQ)
+				}
+				if diff := cmp.Diff([]string{tt.wantQ}, gotQs); diff != "" {
+					t.Errorf("Unexpected queues holding the pod after the update (-want, +got):\n%s", diff)
+				}
+			})
+		}
+	}
+}
+
 // TestPriorityQueue_UpdateWhenInflight ensures to requeue a Pod back to activeQ/backoffQ
 // if it actually got an update that may make it schedulable while being scheduled.
 // See https://github.com/kubernetes/kubernetes/pull/125578#discussion_r1648338033 for more context.
@@ -3354,7 +3460,7 @@ func TestPriorityQueue_UpdateNominatedPodForNode(t *testing.T) {
 	// Attempt to nominate a pod that was already scheduled in the informer cache.
 	// Nothing should change.
 	scheduledPodCopy := scheduledPodInfo.Pod.DeepCopy()
-	scheduledPodInfo.Pod.Spec.NodeName = ""
+	scheduledPodCopy.Spec.NodeName = ""
 	q.AddNominatedPod(logger, mustNewTestPodInfo(t, scheduledPodCopy), &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"})
 	if diff := cmp.Diff(q.nominator, expectedNominatedPods, nominatorCmpOpts...); diff != "" {
 		t.Errorf("Unexpected diff after nominating a scheduled pod (-want, +got):\n%s", diff)
@@ -5512,8 +5618,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				}
 			},
 			want: `
-				scheduler_queued_entities{entity="pod",queue="active"} 1
-				scheduler_queued_entities{entity="podgroup",queue="active"} 1
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="active"} 1
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="active"} 1
 			`,
 		},
 		{
@@ -5525,9 +5631,9 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				}
 			},
 			want: `
-				scheduler_queued_entities{entity="pod",queue="active"} 1
-				scheduler_queued_entities{entity="podgroup",queue="active"} 1
-				scheduler_queued_entities{entity="compositepodgroup",queue="active"} 1
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="active"} 1
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="active"} 1
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="active"} 1
 			`,
 		},
 		{
@@ -5548,8 +5654,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				}
 			},
 			want: `
-				scheduler_queued_entities{entity="podgroup",queue="active"} 0
-				scheduler_queued_entities{entity="podgroup",queue="backoff"} 1
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="backoff"} 1
 			`,
 		},
 		{
@@ -5570,8 +5676,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.unschedulableEntities.addOrUpdate(pgInfo, false, framework.ScheduleAttemptFailure, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="podgroup",queue="active"} 0
-				scheduler_queued_entities{entity="podgroup",queue="unschedulable"} 1
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="unschedulable"} 1
 			`,
 		},
 		{
@@ -5591,8 +5697,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.unschedulableEntities.addOrUpdate(pgInfo, false, framework.ScheduleAttemptFailure, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="podgroup",queue="active"} 0
-				scheduler_queued_entities{entity="podgroup",queue="gated"} 1
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="gated"} 1
 			`,
 		},
 		{
@@ -5610,8 +5716,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				}
 			},
 			want: `
-				scheduler_queued_entities{entity="pod",queue="active"} 0
-				scheduler_queued_entities{entity="pod",queue="unschedulable"} 1
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="unschedulable"} 1
 			`,
 		},
 		{
@@ -5627,8 +5733,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.unschedulableEntities.addOrUpdate(pod, false, framework.ScheduleAttemptFailure, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="pod",queue="active"} 0
-				scheduler_queued_entities{entity="pod",queue="gated"} 1
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="gated"} 1
 			`,
 		},
 		{
@@ -5648,9 +5754,9 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.MoveAllToActiveOrBackoffQueue(logger, framework.EventUnschedulableTimeout, nil, nil, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="pod",queue="active"} 0
-				scheduler_queued_entities{entity="pod",queue="backoff"} 1
-				scheduler_queued_entities{entity="pod",queue="unschedulable"} 0
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="backoff"} 1
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="unschedulable"} 0
 			`,
 		},
 		{
@@ -5671,8 +5777,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.MoveAllToActiveOrBackoffQueue(logger, framework.EventUnschedulableTimeout, nil, nil, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="pod",queue="active"} 1
-				scheduler_queued_entities{entity="pod",queue="unschedulable"} 0
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="active"} 1
+				scheduler_queued_entities{entity="pod",operation="initial_placement",queue="unschedulable"} 0
 			`,
 		},
 		{
@@ -5695,9 +5801,9 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.MoveAllToActiveOrBackoffQueue(logger, framework.EventUnschedulableTimeout, nil, nil, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="podgroup",queue="active"} 0
-				scheduler_queued_entities{entity="podgroup",queue="backoff"} 1
-				scheduler_queued_entities{entity="podgroup",queue="unschedulable"} 0
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="backoff"} 1
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="unschedulable"} 0
 			`,
 		},
 		{
@@ -5721,8 +5827,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.MoveAllToActiveOrBackoffQueue(logger, framework.EventUnschedulableTimeout, nil, nil, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="podgroup",queue="active"} 1
-				scheduler_queued_entities{entity="podgroup",queue="unschedulable"} 0
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="active"} 1
+				scheduler_queued_entities{entity="podgroup",operation="initial_placement",queue="unschedulable"} 0
 			`,
 		},
 		{
@@ -5734,7 +5840,7 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.Add(tCtx, pInfos[6].Pod)
 			},
 			want: `
-				scheduler_queued_entities{entity="compositepodgroup",queue="active"} 1
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="active"} 1
 			`,
 		},
 		{
@@ -5756,8 +5862,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				}
 			},
 			want: `
-				scheduler_queued_entities{entity="compositepodgroup",queue="active"} 0
-				scheduler_queued_entities{entity="compositepodgroup",queue="backoff"} 1
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="backoff"} 1
 			`,
 		},
 		{
@@ -5777,8 +5883,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.unschedulableEntities.addOrUpdate(cpgInfo, false, framework.ScheduleAttemptFailure, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="compositepodgroup",queue="active"} 0
-				scheduler_queued_entities{entity="compositepodgroup",queue="unschedulable"} 1
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="unschedulable"} 1
 			`,
 		},
 		{
@@ -5797,8 +5903,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.unschedulableEntities.addOrUpdate(cpgInfo, false, framework.ScheduleAttemptFailure, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="compositepodgroup",queue="active"} 0
-				scheduler_queued_entities{entity="compositepodgroup",queue="gated"} 1
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="gated"} 1
 			`,
 		},
 		{
@@ -5820,9 +5926,9 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.MoveAllToActiveOrBackoffQueue(logger, framework.EventUnschedulableTimeout, nil, nil, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="compositepodgroup",queue="active"} 0
-				scheduler_queued_entities{entity="compositepodgroup",queue="backoff"} 1
-				scheduler_queued_entities{entity="compositepodgroup",queue="unschedulable"} 0
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="active"} 0
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="backoff"} 1
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="unschedulable"} 0
 			`,
 		},
 		{
@@ -5845,8 +5951,8 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 				queue.MoveAllToActiveOrBackoffQueue(logger, framework.EventUnschedulableTimeout, nil, nil, nil)
 			},
 			want: `
-				scheduler_queued_entities{entity="compositepodgroup",queue="active"} 1
-				scheduler_queued_entities{entity="compositepodgroup",queue="unschedulable"} 0
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="active"} 1
+				scheduler_queued_entities{entity="compositepodgroup",operation="initial_placement",queue="unschedulable"} 0
 			`,
 		},
 	}
@@ -5874,6 +5980,193 @@ func TestQueuedEntitiesMetrics(t *testing.T) {
 						t.Errorf("unexpected collecting result:\n%s", err)
 					}
 				})
+			}
+		})
+	}
+}
+
+// registerResizeMetrics registers the metrics that metrics.Register skips while
+// InPlacePodVerticalScalingSchedulerPreemption is disabled. Register runs once per process,
+// from init here, so it may have run with the gate off.
+func registerResizeMetrics() {
+	metrics.Register()
+	// Each returns AlreadyRegisteredError if Register ran with the gate on.
+	_ = legacyregistry.Register(metrics.ResizeSchedulingAlgorithmLatency)
+	_ = legacyregistry.Register(metrics.ResizePreemptionAttempts)
+	_ = legacyregistry.Register(metrics.ResizePreemptionVictims)
+}
+
+func TestDeferredResizePodQueueMetrics(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, true)
+	registerResizeMetrics()
+
+	const pendingPodsMetadata = `
+		# HELP scheduler_pending_pods [STABLE] Number of pending pods, by the queue type. 'active' means number of pods in activeQ; 'backoff' means number of pods in backoffQ; 'unschedulable' means number of pods in unschedulableEntities that the scheduler attempted to schedule and failed; 'gated' is the number of unschedulable pods that the scheduler never attempted to schedule because they are gated; 'incomplete' means number of pods in incompletePodGroupPods; 'pending' means number of pods in pendingPodGroupPods.
+		# TYPE scheduler_pending_pods gauge
+		scheduler_pending_pods{queue="active"} 0
+		scheduler_pending_pods{queue="backoff"} 0
+		scheduler_pending_pods{queue="gated"} 0
+		scheduler_pending_pods{queue="incomplete"} 0
+		scheduler_pending_pods{queue="pending"} 0
+		scheduler_pending_pods{queue="unschedulable"} 0
+	`
+
+	timestamp := time.Now()
+	unschedulablePlugin := "unschedulable_plugin"
+	gatingPlugin := "gating_plugin"
+	logger := klog.Background()
+
+	resizePod := st.MakePod().Name("resize-pod").Namespace("default").UID("resize-pod-uid").Node("node1").
+		Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj()
+
+	tests := []struct {
+		name               string
+		run                func(tCtx ktesting.TContext, queue *PriorityQueue)
+		wantQueuedEntities string
+		wantIncomingPods   string
+		wantIncomingEnts   string
+	}{
+		{
+			name: "add deferred resize pod to active queue",
+			run: func(tCtx ktesting.TContext, queue *PriorityQueue) {
+				queue.Add(tCtx, resizePod)
+			},
+			wantQueuedEntities: `
+				scheduler_queued_entities{entity="pod",operation="pod_resize",queue="active"} 1
+			`,
+			wantIncomingPods: `
+				scheduler_queue_incoming_pods_total{event="AssignedPodResize",queue="active"} 1
+			`,
+			wantIncomingEnts: `
+				scheduler_queue_incoming_entities_total{entity="pod",event="AssignedPodResize",queue="active"} 1
+			`,
+		},
+		{
+			name: "add deferred resize pod to active queue, then mark as unschedulable and add to unschedulable queue",
+			run: func(tCtx ktesting.TContext, queue *PriorityQueue) {
+				queue.Add(tCtx, resizePod)
+				entity, err := queue.Pop(logger)
+				if err != nil {
+					tCtx.Fatalf("Unexpected error popping from queue: %v", err)
+				}
+				pInfo := entity.(*framework.QueuedPodInfo)
+				pInfo.UnschedulablePlugins = sets.New(unschedulablePlugin)
+				if err := queue.AddUnschedulablePodIfNotPresent(tCtx, pInfo, 1); err != nil {
+					tCtx.Fatalf("Unexpected error adding unschedulable pod: %v", err)
+				}
+			},
+			wantQueuedEntities: `
+				scheduler_queued_entities{entity="pod",operation="pod_resize",queue="active"} 0
+				scheduler_queued_entities{entity="pod",operation="pod_resize",queue="unschedulable"} 1
+			`,
+			wantIncomingPods: `
+				scheduler_queue_incoming_pods_total{event="AssignedPodResize",queue="active"} 1
+				scheduler_queue_incoming_pods_total{event="ScheduleAttemptFailure",queue="unschedulable"} 1
+			`,
+			wantIncomingEnts: `
+				scheduler_queue_incoming_entities_total{entity="pod",event="AssignedPodResize",queue="active"} 1
+			`,
+		},
+		{
+			name: "add deferred resize pod to active queue, then mark as gated and add to unschedulable queue",
+			run: func(tCtx ktesting.TContext, queue *PriorityQueue) {
+				queue.Add(tCtx, resizePod)
+				entity, err := queue.Pop(logger)
+				if err != nil {
+					tCtx.Fatalf("Unexpected error popping from queue: %v", err)
+				}
+				pInfo := entity.(*framework.QueuedPodInfo)
+				pInfo.SetGatingPlugin(gatingPlugin, nil)
+				queue.unschedulableEntities.addOrUpdate(pInfo, false, framework.ScheduleAttemptFailure, nil)
+			},
+			wantQueuedEntities: `
+				scheduler_queued_entities{entity="pod",operation="pod_resize",queue="active"} 0
+				scheduler_queued_entities{entity="pod",operation="pod_resize",queue="gated"} 1
+			`,
+		},
+		{
+			name: "add deferred resize pod, mark as unschedulable, and move to unschedulable queue then backoff queue",
+			run: func(tCtx ktesting.TContext, queue *PriorityQueue) {
+				queue.Add(tCtx, resizePod)
+				entity, err := queue.Pop(logger)
+				if err != nil {
+					tCtx.Fatalf("Unexpected error popping from queue: %v", err)
+				}
+				pInfo := entity.(*framework.QueuedPodInfo)
+				pInfo.UnschedulablePlugins = sets.New(unschedulablePlugin)
+				if err := queue.AddUnschedulablePodIfNotPresent(tCtx, pInfo, 1); err != nil {
+					tCtx.Fatalf("Unexpected error adding unschedulable pod: %v", err)
+				}
+				queue.MoveAllToActiveOrBackoffQueue(logger, framework.EventUnschedulableTimeout, nil, nil, nil)
+			},
+			wantQueuedEntities: `
+				scheduler_queued_entities{entity="pod",operation="pod_resize",queue="active"} 0
+				scheduler_queued_entities{entity="pod",operation="pod_resize",queue="backoff"} 1
+				scheduler_queued_entities{entity="pod",operation="pod_resize",queue="unschedulable"} 0
+			`,
+		},
+		{
+			name: "move deferred resize pod from backoff queue to active queue",
+			run: func(tCtx ktesting.TContext, queue *PriorityQueue) {
+				queue.Add(tCtx, resizePod)
+				entity, err := queue.Pop(logger)
+				if err != nil {
+					tCtx.Fatalf("Unexpected error popping from queue: %v", err)
+				}
+				pInfo := entity.(*framework.QueuedPodInfo)
+				pInfo.UnschedulablePlugins = sets.New(unschedulablePlugin)
+				if err := queue.AddUnschedulablePodIfNotPresent(tCtx, pInfo, 1); err != nil {
+					tCtx.Fatalf("Unexpected error adding unschedulable pod: %v", err)
+				}
+				queue.clock.(*testingclock.FakeClock).Step(3 * time.Second)
+				queue.MoveAllToActiveOrBackoffQueue(logger, framework.EventUnschedulableTimeout, nil, nil, nil)
+			},
+			wantQueuedEntities: `
+				scheduler_queued_entities{entity="pod",operation="pod_resize",queue="active"} 1
+				scheduler_queued_entities{entity="pod",operation="pod_resize",queue="unschedulable"} 0
+			`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			metrics.QueuedEntities.Reset()
+			metrics.SchedulerQueueIncomingPods.Reset()
+			metrics.SchedulerQueueIncomingEntities.Reset()
+			metrics.ActivePods().Set(0)
+			metrics.BackoffPods().Set(0)
+			metrics.UnschedulablePods().Set(0)
+			metrics.GatedPods().Set(0)
+			metrics.IncompletePodGroupPods().Set(0)
+			metrics.PendingPodGroupPods().Set(0)
+			metrics.UnschedulableReason(unschedulablePlugin, resizePod.Spec.SchedulerName).Set(0)
+
+			queue := NewTestQueue(tCtx, newDefaultQueueSort(), WithClock(testingclock.NewFakeClock(timestamp)))
+			tt.run(tCtx, queue)
+
+			if err := testutil.CollectAndCompare(metrics.QueuedEntities, strings.NewReader(queuedEntitiesMetricMetadata+tt.wantQueuedEntities), "scheduler_queued_entities"); err != nil {
+				t.Errorf("unexpected scheduler_queued_entities:\n%s", err)
+			}
+			if err := testutil.GatherAndCompare(metrics.GetGather(), strings.NewReader(pendingPodsMetadata), "scheduler_pending_pods"); err != nil {
+				t.Errorf("unexpected scheduler_pending_pods:\n%s", err)
+			}
+			if tt.wantIncomingPods != "" {
+				if err := testutil.CollectAndCompare(metrics.SchedulerQueueIncomingPods, strings.NewReader(queueMetricMetadata+tt.wantIncomingPods), "scheduler_queue_incoming_pods_total"); err != nil {
+					t.Errorf("unexpected scheduler_queue_incoming_pods_total:\n%s", err)
+				}
+			}
+			if tt.wantIncomingEnts != "" {
+				if err := testutil.CollectAndCompare(metrics.SchedulerQueueIncomingEntities, strings.NewReader(queueIncomingEntitiesMetricMetadata+tt.wantIncomingEnts), "scheduler_queue_incoming_entities_total"); err != nil {
+					t.Errorf("unexpected scheduler_queue_incoming_entities_total:\n%s", err)
+				}
+			}
+			unschedCount, err := testutil.GetGaugeMetricValue(metrics.UnschedulableReason(unschedulablePlugin, resizePod.Spec.SchedulerName))
+			if err != nil {
+				t.Fatalf("Failed to get UnschedulableReason gauge value: %v", err)
+			}
+			if unschedCount != 0 {
+				t.Errorf("Expected UnschedulableReason gauge to be 0 for deferred resize pod, got %v", unschedCount)
 			}
 		})
 	}
@@ -9254,6 +9547,234 @@ func TestAddPodGroup(t *testing.T) {
 	}
 }
 
+// queueAdd describes a single addition of an entity to activeQ or backoffQ.
+type queueAdd struct {
+	queue     string
+	size      int
+	timestamp time.Time
+}
+
+// addRecorder records the size of each entity at the moment it is added to activeQ or backoffQ,
+// which is the moment it becomes visible to Pop. Pop can take an entity from backoffQ when activeQ is empty.
+type addRecorder struct {
+	adds []queueAdd
+}
+
+type addRecordingActiveQueue struct {
+	activeQueuer
+	recorder *addRecorder
+}
+
+func (aq *addRecordingActiveQueue) add(logger klog.Logger, entity framework.QueuedEntityInfo, event string, strategy *queueingStrategy) {
+	aq.recorder.adds = append(aq.recorder.adds, queueAdd{queue: activeQ, size: entity.Size(), timestamp: entity.GetTimestamp()})
+	aq.activeQueuer.add(logger, entity, event, strategy)
+}
+
+type addRecordingBackoffQueue struct {
+	backoffQueuer
+	recorder *addRecorder
+}
+
+func (bq *addRecordingBackoffQueue) add(logger klog.Logger, entity framework.QueuedEntityInfo, event string, strategy *queueingStrategy) {
+	bq.recorder.adds = append(bq.recorder.adds, queueAdd{queue: backoffQ, size: entity.Size(), timestamp: entity.GetTimestamp()})
+	bq.backoffQueuer.add(logger, entity, event, strategy)
+}
+
+// TestAddGenericPodGroupAddsWaitingPodsAtOnce verifies that the pods waiting in incompletePodGroupPods
+// never make their root visible to Pop with only a part of them.
+func TestAddGenericPodGroupAddsWaitingPodsAtOnce(t *testing.T) {
+	const ns = "ns1"
+	makePods := func(pgName string, names ...string) []*v1.Pod {
+		var pods []*v1.Pod
+		for _, name := range names {
+			pods = append(pods, st.MakePod().Name(name).Namespace(ns).UID(name).PodGroupName(pgName).Obj())
+		}
+		return pods
+	}
+	rootCPG := st.MakeCompositePodGroup().Name("root-cpg").Namespace(ns).Obj()
+	queuedChild := st.MakePodGroup().Name("pg-queued").Namespace(ns).ParentCompositePodGroup(rootCPG.Name).Obj()
+
+	tests := []struct {
+		name string
+		// initialCPGs, initialPodGroups and initialPods are added in this order before groupToAdd.
+		initialCPGs         []*schedulingv1beta1.CompositePodGroup
+		initialPodGroups    []*schedulingv1beta1.PodGroup
+		initialPods         []*v1.Pod
+		rootInFlight        bool
+		rootInBackoffQ      bool
+		rootInUnschedulable bool
+		// Exactly one of podGroupToAdd and cpgToAdd is set.
+		podGroupToAdd *schedulingv1beta1.PodGroup
+		cpgToAdd      *schedulingv1beta1.CompositePodGroup
+		// expectedAdds are the additions of the root to activeQ and backoffQ caused by adding the group.
+		// Timestamps are not compared.
+		expectedAdds []queueAdd
+		// expectFirstPodTimestamp is set when adding the group creates the root,
+		// which then has to take the timestamp of the pod that was added first.
+		expectFirstPodTimestamp bool
+		expectedPending         []string
+		// expectedUnschedulableSize is the expected size of the root in unschedulableEntities.
+		// Zero means the root is not expected there.
+		expectedUnschedulableSize int
+	}{
+		{
+			name:                    "PodGroup root is not queued yet",
+			initialPods:             makePods("pg", "pod1", "pod2", "pod3"),
+			podGroupToAdd:           st.MakePodGroup().Name("pg").Namespace(ns).Obj(),
+			expectedAdds:            []queueAdd{{queue: activeQ, size: 3}},
+			expectFirstPodTimestamp: true,
+		},
+		{
+			name: "CompositePodGroup root arrives last with pods waiting in several children",
+			initialPodGroups: []*schedulingv1beta1.PodGroup{
+				st.MakePodGroup().Name("pg-a").Namespace(ns).ParentCompositePodGroup(rootCPG.Name).Obj(),
+				st.MakePodGroup().Name("pg-b").Namespace(ns).ParentCompositePodGroup(rootCPG.Name).Obj(),
+			},
+			initialPods:             append(makePods("pg-a", "a1", "a2"), makePods("pg-b", "b1", "b2", "b3")...),
+			cpgToAdd:                rootCPG,
+			expectedAdds:            []queueAdd{{queue: activeQ, size: 5}},
+			expectFirstPodTimestamp: true,
+		},
+		{
+			name:             "CompositePodGroup root is already queued with pods of another child",
+			initialCPGs:      []*schedulingv1beta1.CompositePodGroup{rootCPG},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{queuedChild},
+			initialPods:      append(makePods(queuedChild.Name, "queued1", "queued2"), makePods("pg", "pod1", "pod2", "pod3")...),
+			podGroupToAdd:    st.MakePodGroup().Name("pg").Namespace(ns).ParentCompositePodGroup(rootCPG.Name).Obj(),
+			expectedAdds:     []queueAdd{{queue: activeQ, size: 5}},
+		},
+		{
+			name:             "CompositePodGroup root is in flight",
+			initialCPGs:      []*schedulingv1beta1.CompositePodGroup{rootCPG},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{queuedChild},
+			initialPods:      append(makePods(queuedChild.Name, "queued1", "queued2"), makePods("pg", "pod1", "pod2", "pod3")...),
+			rootInFlight:     true,
+			podGroupToAdd:    st.MakePodGroup().Name("pg").Namespace(ns).ParentCompositePodGroup(rootCPG.Name).Obj(),
+			expectedPending:  []string{"pod1", "pod2", "pod3"},
+		},
+		{
+			name:             "CompositePodGroup root is in backoffQ",
+			initialCPGs:      []*schedulingv1beta1.CompositePodGroup{rootCPG},
+			initialPodGroups: []*schedulingv1beta1.PodGroup{queuedChild},
+			initialPods:      append(makePods(queuedChild.Name, "queued1", "queued2"), makePods("pg", "pod1", "pod2", "pod3")...),
+			rootInBackoffQ:   true,
+			podGroupToAdd:    st.MakePodGroup().Name("pg").Namespace(ns).ParentCompositePodGroup(rootCPG.Name).Obj(),
+			expectedAdds:     []queueAdd{{queue: backoffQ, size: 5}},
+		},
+		{
+			name:                      "CompositePodGroup root is in unschedulableEntities",
+			initialCPGs:               []*schedulingv1beta1.CompositePodGroup{rootCPG},
+			initialPodGroups:          []*schedulingv1beta1.PodGroup{queuedChild},
+			initialPods:               append(makePods(queuedChild.Name, "queued1", "queued2"), makePods("pg", "pod1", "pod2", "pod3")...),
+			rootInUnschedulable:       true,
+			podGroupToAdd:             st.MakePodGroup().Name("pg").Namespace(ns).ParentCompositePodGroup(rootCPG.Name).Obj(),
+			expectedUnschedulableSize: 5,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:                 true,
+				features.TopologyAwareWorkloadScheduling: true,
+				features.CompositePodGroup:               true,
+			})
+			logger, ctx := ktesting.NewTestContext(t)
+
+			fakeClock := testingclock.NewFakeClock(time.Now())
+			firstPodTimestamp := fakeClock.Now()
+			q := NewTestQueue(ctx, newDefaultQueueSort(), WithClock(fakeClock))
+			defer q.Close()
+
+			for _, cpg := range tt.initialCPGs {
+				q.AddGenericPodGroup(logger, fwk.NewGenericCompositePodGroup(cpg))
+			}
+			for _, pg := range tt.initialPodGroups {
+				q.AddGenericPodGroup(logger, fwk.NewGenericPodGroup(pg.DeepCopy()))
+			}
+			for _, pod := range tt.initialPods {
+				q.Add(ctx, pod)
+				// Give every pod its own timestamp.
+				fakeClock.Step(time.Second)
+			}
+			rootLookup := newQueuedPodGroupInfoForLookup(ns, rootCPG.Name, fwk.CompositePodGroupKeyType)
+			if tt.rootInFlight {
+				popped, err := q.Pop(logger)
+				if err != nil {
+					t.Fatalf("Unexpected error from Pop: %v", err)
+				}
+				if got, want := queuedEntityKeyFunc(popped), queuedEntityKeyFunc(rootLookup); got != want {
+					t.Fatalf("Expected Pop to return root %q, got %q", want, got)
+				}
+			}
+			if tt.rootInBackoffQ {
+				// Place the root in backoffQ directly instead of failing a scheduling attempt:
+				// the test only needs a root that is still backing off when the group arrives.
+				root := q.activeQ.delete(rootLookup)
+				if root == nil {
+					t.Fatalf("Expected root %q in activeQ", rootCPG.Name)
+				}
+				rootInfo := root.(*framework.QueuedPodGroupInfo)
+				rootInfo.UnschedulableCount = 1
+				rootInfo.Timestamp = q.clock.Now()
+				rootInfo.UnschedulablePlugins = sets.New("fooPlugin")
+				q.backoffQ.add(logger, rootInfo, framework.EventUnscheduledPodAdd.Label(), nil)
+			}
+			if tt.rootInUnschedulable {
+				// Same shortcut as for backoffQ: place the root in unschedulableEntities directly.
+				root := q.activeQ.delete(rootLookup)
+				if root == nil {
+					t.Fatalf("Expected root %q in activeQ", rootCPG.Name)
+				}
+				rootInfo := root.(*framework.QueuedPodGroupInfo)
+				rootInfo.UnschedulableCount = 1
+				rootInfo.Timestamp = q.clock.Now()
+				rootInfo.UnschedulablePlugins = sets.New("fooPlugin")
+				q.unschedulableEntities.addOrUpdate(rootInfo, false, framework.EventUnscheduledPodAdd.Label(), nil)
+			}
+
+			recorder := &addRecorder{}
+			q.activeQ = &addRecordingActiveQueue{activeQueuer: q.activeQ, recorder: recorder}
+			q.backoffQ = &addRecordingBackoffQueue{backoffQueuer: q.backoffQ, recorder: recorder}
+
+			if tt.cpgToAdd != nil {
+				q.AddGenericPodGroup(logger, fwk.NewGenericCompositePodGroup(tt.cpgToAdd))
+			} else {
+				q.AddGenericPodGroup(logger, fwk.NewGenericPodGroup(tt.podGroupToAdd.DeepCopy()))
+			}
+
+			if diff := cmp.Diff(tt.expectedAdds, recorder.adds, cmp.AllowUnexported(queueAdd{}), cmpopts.IgnoreFields(queueAdd{}, "timestamp"), cmpopts.EquateEmpty()); diff != "" {
+				t.Fatalf("Unexpected additions of the root to activeQ and backoffQ (-want,+got):\n%s", diff)
+			}
+			if tt.expectFirstPodTimestamp {
+				if got := recorder.adds[0].timestamp; !got.Equal(firstPodTimestamp) {
+					t.Errorf("Expected the root to take the earliest pod timestamp %v, got %v", firstPodTimestamp, got)
+				}
+			}
+
+			// The pods must not move the root out of unschedulableEntities: they wait there with it.
+			gotUnschedulableSize := 0
+			if root := q.unschedulableEntities.get(rootLookup); root != nil {
+				gotUnschedulableSize = root.Size()
+			}
+			if gotUnschedulableSize != tt.expectedUnschedulableSize {
+				t.Errorf("Expected the root in unschedulableEntities to have %d pods, got %d", tt.expectedUnschedulableSize, gotUnschedulableSize)
+			}
+
+			var gotPending []string
+			for _, pod := range q.PendingPodGroupPods() {
+				gotPending = append(gotPending, pod.Name)
+			}
+			if diff := cmp.Diff(tt.expectedPending, gotPending, cmpopts.EquateEmpty(), cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+				t.Errorf("Unexpected pods in pendingPodGroupPods (-want,+got):\n%s", diff)
+			}
+			if got := q.IncompletePodGroupPodsPods(); len(got) != 0 {
+				t.Errorf("Expected no pods in incompletePodGroupPods, got %d", len(got))
+			}
+		})
+	}
+}
+
 func TestUpdatePodGroup(t *testing.T) {
 	pgName := "pg-test"
 	p1 := st.MakePod().Name("pod1").Namespace("ns1").UID("pod1").Label("allow", "").PodGroupName(pgName).Obj()
@@ -10710,7 +11231,7 @@ func TestPriorityQueue_DeferredPodGroupCompatibility(t *testing.T) {
 	}{
 		{
 			name: "deferred pod with scheduling group is queued individually",
-			pod: st.MakePod().Name("pod1").Namespace("ns1").UID("pod1").PodGroupName("pg1").
+			pod: st.MakePod().Name("pod1").Namespace("ns1").UID("pod1").Node("node1").PodGroupName("pg1").
 				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
 			expectIsGroupMember: false,
 		},
@@ -10762,6 +11283,104 @@ func TestPriorityQueue_DeferredPodGroupCompatibility(t *testing.T) {
 		})
 	}
 }
+
+// relevancePreEnqueuePlugin is a preEnqueuePlugin that implements fwk.RelevancePlugin.
+type relevancePreEnqueuePlugin struct {
+	preEnqueuePlugin
+	relevant bool
+}
+
+func (pl *relevancePreEnqueuePlugin) IsRelevantForPodResize() bool {
+	return pl.relevant
+}
+
+func TestPriorityQueue_PreEnqueueForDeferredResize(t *testing.T) {
+	metrics.Register()
+	deferredPod := st.MakePod().Name("p").Namespace("ns1").UID("p").Node("node1").
+		Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj()
+	pendingPod := st.MakePod().Name("p").Namespace("ns1").UID("p").Obj()
+
+	// Every plugin gates every pod (no allowlists), so the pod reaches activeQ only if its plugin is skipped.
+	tests := []struct {
+		name        string
+		gateEnabled bool
+		pod         *v1.Pod
+		plugin      fwk.PreEnqueuePlugin
+		wantGatedBy string
+	}{
+		{
+			name:        "deferred resize skips a plugin that doesn't implement RelevancePlugin",
+			gateEnabled: true,
+			pod:         deferredPod,
+			plugin:      &preEnqueuePlugin{name: "not-implementing"},
+		},
+		{
+			name:        "deferred resize skips a plugin that opts out",
+			gateEnabled: true,
+			pod:         deferredPod,
+			plugin:      &relevancePreEnqueuePlugin{preEnqueuePlugin: preEnqueuePlugin{name: "opted-out"}, relevant: false},
+		},
+		{
+			name:        "deferred resize runs a plugin that opts in",
+			gateEnabled: true,
+			pod:         deferredPod,
+			plugin:      &relevancePreEnqueuePlugin{preEnqueuePlugin: preEnqueuePlugin{name: "relevant"}, relevant: true},
+			wantGatedBy: "relevant",
+		},
+		{
+			name:        "pod without a deferred resize runs every plugin",
+			gateEnabled: true,
+			pod:         pendingPod,
+			plugin:      &preEnqueuePlugin{name: "not-implementing"},
+			wantGatedBy: "not-implementing",
+		},
+		{
+			name:        "deferred resize runs every plugin with the gate disabled",
+			pod:         deferredPod,
+			plugin:      &preEnqueuePlugin{name: "not-implementing"},
+			wantGatedBy: "not-implementing",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The queue reads the gate at construction.
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, tt.gateEnabled)
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			m := map[string]map[string]fwk.PreEnqueuePlugin{"": {tt.plugin.Name(): tt.plugin}}
+			resizeM := map[string]map[string]fwk.PreEnqueuePlugin{"": {}}
+			if framework.IsRelevantForPodResize(tt.plugin) {
+				resizeM[""][tt.plugin.Name()] = tt.plugin
+			}
+			q := NewTestQueue(ctx, newDefaultQueueSort(), WithPreEnqueuePluginMap(m), WithResizePreEnqueuePluginMap(resizeM))
+			defer q.Close()
+			q.Add(ctx, tt.pod)
+
+			lookup := newQueuedPodInfoForLookup(tt.pod)
+			entity := q.unschedulableEntities.get(lookup)
+			if tt.wantGatedBy == "" {
+				if entity != nil {
+					t.Fatalf("Expected the plugin to be skipped, but the pod is in unschedulableEntities (gated: %v)", entity.Gated())
+				}
+				if !q.activeQ.has(lookup) {
+					t.Fatal("Expected the pod in activeQ")
+				}
+				return
+			}
+			pInfo, ok := entity.(*framework.QueuedPodInfo)
+			if !ok || !pInfo.Gated() {
+				t.Fatalf("Expected the pod to be gated by %q, got %v", tt.wantGatedBy, entity)
+			}
+			if pInfo.GatingPlugin != tt.wantGatedBy {
+				t.Errorf("Unexpected gating plugin: want %q, got %q", tt.wantGatedBy, pInfo.GatingPlugin)
+			}
+		})
+	}
+}
+
 func TestPriorityQueue_PreQueueingHint(t *testing.T) {
 	tests := []struct {
 		name           string

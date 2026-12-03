@@ -43,6 +43,11 @@ type FakeRuntimeHelper struct {
 	Err                               error
 	PodStats                          map[kubetypes.UID]*statsapi.PodStats
 	EffectiveEphemeralVolumeLimitFunc func(pod *v1.Pod, volumeName string) (*resource.Quantity, error)
+	// PodSwapStatsByUID is returned by PodSwapStats.
+	PodSwapStatsByUID map[kubetypes.UID]*statsapi.PodStats
+	// PodSwapStatsCalls counts PodSwapStats calls.
+	PodSwapStatsCalls        int
+	CleanedSubPathContainers []string
 }
 
 func (f *FakeRuntimeHelper) GenerateRunContainerOptions(_ context.Context, pod *v1.Pod, container *v1.Container, podIP string, podIPs []string, imageVolumes kubecontainer.ImageVolumes) (*kubecontainer.RunContainerOptions, func(), error) {
@@ -135,6 +140,14 @@ func (f *FakeRuntimeHelper) PodCPUAndMemoryStats(_ context.Context, pod *v1.Pod,
 	return nil, fmt.Errorf("stats for pod %q not found", pod.UID)
 }
 
+func (f *FakeRuntimeHelper) PodSwapStats(_ context.Context, pod *v1.Pod, _ *kubecontainer.PodStatus) (*statsapi.PodStats, error) {
+	f.PodSwapStatsCalls++
+	if stats, ok := f.PodSwapStatsByUID[pod.UID]; ok {
+		return stats, nil
+	}
+	return nil, fmt.Errorf("swap stats for pod %q not found", pod.UID)
+}
+
 func (f *FakeRuntimeHelper) OnPodSandboxReady(_ context.Context, _ *v1.Pod) error {
 	// Not implemented
 	return nil
@@ -151,4 +164,9 @@ func (f *FakeRuntimeHelper) EffectiveEphemeralVolumeLimit(pod *v1.Pod, volumeNam
 		return f.EffectiveEphemeralVolumeLimitFunc(pod, volumeName)
 	}
 	return nil, nil
+}
+
+func (f *FakeRuntimeHelper) CleanContainerSubPaths(_ kubetypes.UID, containerName string) error {
+	f.CleanedSubPathContainers = append(f.CleanedSubPathContainers, containerName)
+	return nil
 }

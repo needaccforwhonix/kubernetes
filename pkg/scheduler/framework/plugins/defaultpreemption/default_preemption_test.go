@@ -51,7 +51,7 @@ import (
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	componentmetrics "k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/testutil"
-	compresource "k8s.io/component-helpers/resource"
+	resourcehelper "k8s.io/component-helpers/resource"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
@@ -167,8 +167,8 @@ func (pl *TestPlugin) Filter(ctx context.Context, state fwk.CycleState, pod *v1.
 	return nil
 }
 
-// SkipOnDeferredFilterPlugin is a mock plugin used to verify that skipped plugins
-// are bypassed in preemption and reprieve dry-runs.
+// SkipOnDeferredFilterPlugin is a mock plugin that does not implement RelevancePlugin,
+// used to verify that irrelevant plugins are bypassed in preemption and reprieve dry-runs.
 type SkipOnDeferredFilterPlugin struct{}
 
 func newSkipOnDeferredFilterPlugin(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
@@ -179,12 +179,7 @@ func (pl *SkipOnDeferredFilterPlugin) Name() string {
 	return "skip-on-deferred"
 }
 
-// PreFilter returns Skip for deferred resize pods, causing the framework to
-// bypass execution of its Filter method. For other pods, it returns Success.
 func (pl *SkipOnDeferredFilterPlugin) PreFilter(ctx context.Context, state fwk.CycleState, p *v1.Pod, nodes []fwk.NodeInfo) (*fwk.PreFilterResult, *fwk.Status) {
-	if compresource.IsPodResizeDeferred(p) {
-		return nil, fwk.NewStatus(fwk.Skip)
-	}
 	return nil, nil
 }
 
@@ -193,7 +188,7 @@ func (pl *SkipOnDeferredFilterPlugin) PreFilterExtensions() fwk.PreFilterExtensi
 }
 
 // Filter always returns Unschedulable. This method should only be reached
-// and executed if PreFilter did not return Skip (i.e. for non-deferred pods).
+// and executed if the plugin was not skipped (i.e. for non-deferred pods).
 func (pl *SkipOnDeferredFilterPlugin) Filter(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) *fwk.Status {
 	return fwk.NewStatus(fwk.Unschedulable, "SkipOnDeferredFilterPlugin: always fail for non-deferred pods")
 }
@@ -203,6 +198,31 @@ const (
 	LabelValueViolatingPDB    = "violating"
 	LabelValueNonViolatingPDB = "non-violating"
 )
+
+func withContainerAllocatedResources(pod *v1.Pod, allocMap map[v1.ResourceName]string) *v1.Pod {
+	res := v1.ResourceList{}
+	for k, v := range allocMap {
+		res[k] = resource.MustParse(v)
+	}
+	pod.Status.ContainerStatuses = make([]v1.ContainerStatus, len(pod.Spec.Containers))
+	for i, c := range pod.Spec.Containers {
+		pod.Status.ContainerStatuses[i] = v1.ContainerStatus{
+			Name:               c.Name,
+			AllocatedResources: res.DeepCopy(),
+		}
+	}
+	return pod
+}
+
+func withPodAllocatedResources(pod *v1.Pod, allocMap map[v1.ResourceName]string) *v1.Pod {
+	res := v1.ResourceList{}
+	for k, v := range allocMap {
+		res[k] = resource.MustParse(v)
+	}
+	pod.Status.AllocatedResources = res
+	pod.Status.Resources = &v1.ResourceRequirements{Requests: res.DeepCopy()}
+	return pod
+}
 
 func TestPostFilter(t *testing.T) {
 	onePodRes := map[v1.ResourceName]string{v1.ResourcePods: "1"}
@@ -452,6 +472,81 @@ func TestPostFilter(t *testing.T) {
 			wantStatus: fwk.NewStatus(fwk.Success, "preemption: found a potential placement for pod on node node1, preempting 1 victims"),
 		},
 		{
+			name: "regular pod preemption counts non-victim deferred resize pods on the node at max(desired, allocated, actual)",
+			pod: st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Priority(highPriority).Req(map[v1.ResourceName]string{
+				v1.ResourceCPU:    "100m",
+				v1.ResourceMemory: "100",
+			}).Obj(),
+			pods: []*v1.Pod{
+				// After evicting p1, p (100m/100) would fit if p-nonvictim were counted at allocated (50m/50),
+				// but a non-resize preemptor must reserve p-nonvictim's desired resize (150m/150).
+				withContainerAllocatedResources(
+					st.MakePod().Name("p-nonvictim").UID("p-nonvictim").Namespace(v1.NamespaceDefault).Priority(highPriority).Node("node1").Req(map[v1.ResourceName]string{
+						v1.ResourceCPU:    "150m",
+						v1.ResourceMemory: "150",
+					}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+				st.MakePod().Name("p1").UID("p1").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Req(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "50m",
+					v1.ResourceMemory: "50",
+				}).Obj(),
+			},
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Obj(),
+			},
+			filteredNodesStatuses: framework.NewNodeToStatus(map[string]*fwk.Status{
+				"node1": fwk.NewStatus(fwk.Unschedulable),
+			}, fwk.NewStatus(fwk.UnschedulableAndUnresolvable)),
+			features: feature.Features{
+				EnableInPlacePodVerticalScalingSchedulerPreemption: true,
+			},
+			wantResult: framework.NewPostFilterResultWithNominatedNode(""),
+			wantStatus: fwk.NewStatus(fwk.Unschedulable, "preemption: 0/1 nodes are available: 1 Insufficient cpu, 1 Insufficient memory."),
+		},
+		{
+			name: "regular pod preemption counts candidate victim deferred resize pods at max(desired, allocated, actual) during reprieve",
+			pod: st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Priority(highPriority).Req(map[v1.ResourceName]string{
+				v1.ResourceCPU:    "100m",
+				v1.ResourceMemory: "100",
+			}).Obj(),
+			pods: []*v1.Pod{
+				// Counting victims at allocated (50m/50) would reprieve one alongside p (100m+50m <= 200m);
+				// counting them at desired (150m/150) requires evicting both.
+				withContainerAllocatedResources(
+					st.MakePod().Name("p1").UID("p1").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Req(map[v1.ResourceName]string{
+						v1.ResourceCPU:    "150m",
+						v1.ResourceMemory: "150",
+					}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+				withContainerAllocatedResources(
+					st.MakePod().Name("p2").UID("p2").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Req(map[v1.ResourceName]string{
+						v1.ResourceCPU:    "150m",
+						v1.ResourceMemory: "150",
+					}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+			},
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Obj(),
+			},
+			filteredNodesStatuses: framework.NewNodeToStatus(map[string]*fwk.Status{
+				"node1": fwk.NewStatus(fwk.Unschedulable),
+			}, fwk.NewStatus(fwk.UnschedulableAndUnresolvable)),
+			features: feature.Features{
+				EnableInPlacePodVerticalScalingSchedulerPreemption: true,
+			},
+			wantResult: framework.NewPostFilterResultWithNominatedNode("node1"),
+			wantStatus: fwk.NewStatus(fwk.Success, "preemption: found a potential placement for pod on node node1, preempting 2 victims"),
+		},
+		{
 			name: "deferred pod resize preemption success (mitigates double counting)",
 			pod: st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
 				v1.ResourceCPU:    "200m",
@@ -460,9 +555,9 @@ func TestPostFilter(t *testing.T) {
 			pods: []*v1.Pod{
 				// Resizing pod itself is running on node1 with cached resource requests
 				st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
-					v1.ResourceCPU:    "100m",
-					v1.ResourceMemory: "100",
-				}).Obj(),
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
 				// Victim pod to preempt
 				st.MakePod().Name("p1").UID("p1").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Req(map[v1.ResourceName]string{
 					v1.ResourceCPU:    "100m",
@@ -482,7 +577,7 @@ func TestPostFilter(t *testing.T) {
 				EnableInPlacePodVerticalScalingSchedulerPreemption: true,
 			},
 			wantResult: framework.NewPostFilterResultWithNominatedNode("node1"),
-			wantStatus: fwk.NewStatus(fwk.Success, "preemption: found a potential placement for pod on node node1, preempting 1 victims"),
+			wantStatus: fwk.NewStatus(fwk.Success, "preemption: found potential victims for pod resize on node node1, preempting 1 victims"),
 		},
 		{
 			name: "deferred pod resize preemption success (bypasses skipped filter plugins)",
@@ -492,9 +587,9 @@ func TestPostFilter(t *testing.T) {
 			}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
 			pods: []*v1.Pod{
 				st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
-					v1.ResourceCPU:    "100m",
-					v1.ResourceMemory: "100",
-				}).Obj(),
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
 				st.MakePod().Name("p1").UID("p1").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Req(map[v1.ResourceName]string{
 					v1.ResourceCPU:    "100m",
 					v1.ResourceMemory: "100",
@@ -515,8 +610,13 @@ func TestPostFilter(t *testing.T) {
 			registerPlugins: []tf.RegisterPluginFunc{
 				tf.RegisterPluginAsExtensions("skip-on-deferred", newSkipOnDeferredFilterPlugin, "Filter", "PreFilter"),
 			},
+			extender: &tf.FakeExtender{
+				ExtenderName:     "FakeExtender1",
+				NodeCacheCapable: true,
+				Predicates:       []tf.FitPredicate{tf.ErrorPredicateExtender},
+			},
 			wantResult: framework.NewPostFilterResultWithNominatedNode("node1"),
-			wantStatus: fwk.NewStatus(fwk.Success, "preemption: found a potential placement for pod on node node1, preempting 1 victims"),
+			wantStatus: fwk.NewStatus(fwk.Success, "preemption: found potential victims for pod resize on node node1, preempting 1 victims"),
 		},
 		{
 			name: "deferred pod resize preemption fails because victim search is isolated to host node",
@@ -526,9 +626,9 @@ func TestPostFilter(t *testing.T) {
 			}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
 			pods: []*v1.Pod{
 				st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
-					v1.ResourceCPU:    "100m",
-					v1.ResourceMemory: "100",
-				}).Obj(),
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
 				// p2 is a low priority victim running on node2 (not the host node!)
 				st.MakePod().Name("p2").UID("p2").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node2").Req(map[v1.ResourceName]string{
 					v1.ResourceCPU:    "100m",
@@ -551,8 +651,211 @@ func TestPostFilter(t *testing.T) {
 			features: feature.Features{
 				EnableInPlacePodVerticalScalingSchedulerPreemption: true,
 			},
+			extender: &tf.FakeExtender{
+				ExtenderName:     "FakeExtender1",
+				NodeCacheCapable: true,
+				Predicates:       []tf.FitPredicate{tf.TruePredicateExtender},
+			},
 			wantResult: framework.NewPostFilterResultWithNominatedNode(""),
-			wantStatus: fwk.NewStatus(fwk.Unschedulable, "preemption: 0/2 nodes are available: 1 No preemption victims found for incoming pod, 1 Preemption is not helpful for scheduling."),
+			wantStatus: fwk.NewStatus(fwk.Unschedulable, "preemption: 0/1 nodes are available: 1 No preemption victims found for pod resize."),
+		},
+		{
+			name: "deferred pod resize preemption is not helpful when the assigned node is unresolvable",
+			pod: st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+				v1.ResourceCPU:    "200m",
+				v1.ResourceMemory: "200",
+			}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			pods: []*v1.Pod{
+				st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			},
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Obj(),
+				st.MakeNode().Name("node2").Capacity(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Obj(),
+			},
+			filteredNodesStatuses: framework.NewNodeToStatus(map[string]*fwk.Status{
+				"node1": fwk.NewStatus(fwk.UnschedulableAndUnresolvable),
+			}, fwk.NewStatus(fwk.UnschedulableAndUnresolvable)),
+			features: feature.Features{
+				EnableInPlacePodVerticalScalingSchedulerPreemption: true,
+			},
+			wantResult: framework.NewPostFilterResultWithNominatedNode(""),
+			wantStatus: fwk.NewStatus(fwk.Unschedulable, "preemption: 0/1 nodes are available: 1 Preemption is not helpful for pod resize."),
+		},
+		{
+			name: "deferred pod resize preemption reprieves victims using max(allocated, actual) (partial reprieve)",
+			pod: withContainerAllocatedResources(
+				st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "100m",
+					v1.ResourceMemory: "100",
+				}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+				map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+			),
+			pods: []*v1.Pod{
+				withContainerAllocatedResources(
+					st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+						v1.ResourceCPU:    "100m",
+						v1.ResourceMemory: "100",
+					}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+				// Victims p1, p2, p3 each have unfulfilled deferred resizes requesting 200m/200,
+				// but only 50m/50 allocated. With max(allocated, actual), 2 of the 3 victims fit
+				// alongside p (100m + 50m + 50m = 200m), so only 1 victim needs to be preempted.
+				withContainerAllocatedResources(
+					st.MakePod().Name("p1").UID("p1").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Req(map[v1.ResourceName]string{
+						v1.ResourceCPU:    "200m",
+						v1.ResourceMemory: "200",
+					}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+				withContainerAllocatedResources(
+					st.MakePod().Name("p2").UID("p2").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Req(map[v1.ResourceName]string{
+						v1.ResourceCPU:    "200m",
+						v1.ResourceMemory: "200",
+					}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+				withContainerAllocatedResources(
+					st.MakePod().Name("p3").UID("p3").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Req(map[v1.ResourceName]string{
+						v1.ResourceCPU:    "200m",
+						v1.ResourceMemory: "200",
+					}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+			},
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Obj(),
+			},
+			filteredNodesStatuses: framework.NewNodeToStatus(map[string]*fwk.Status{
+				"node1": fwk.NewStatus(fwk.Unschedulable),
+			}, fwk.NewStatus(fwk.UnschedulableAndUnresolvable)),
+			features: feature.Features{
+				EnableInPlacePodVerticalScalingSchedulerPreemption: true,
+			},
+			wantResult: framework.NewPostFilterResultWithNominatedNode("node1"),
+			wantStatus: fwk.NewStatus(fwk.Success, "preemption: found potential victims for pod resize on node node1, preempting 1 victims"),
+		},
+		{
+			name: "deferred pod resize preemption evaluates non-victim deferred resize pods on the node using max(allocated, actual)",
+			pod: withContainerAllocatedResources(
+				st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "100m",
+					v1.ResourceMemory: "100",
+				}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+				map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+			),
+			pods: []*v1.Pod{
+				withContainerAllocatedResources(
+					st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+						v1.ResourceCPU:    "100m",
+						v1.ResourceMemory: "100",
+					}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+				// p-nonvictim is an equal-priority pod (not a candidate victim) with an unfulfilled
+				// deferred resize requesting 100m/100, but only 50m/50 allocated. Evaluating it at
+				// max(allocated, actual) means p (100m) + p-nonvictim (50m) + 1 reprieved victim (50m)
+				// fits in 200m, so p only preempts 1 victim instead of preempting a second victim on
+				// behalf of p-nonvictim's desired resize.
+				withContainerAllocatedResources(
+					st.MakePod().Name("p-nonvictim").UID("p-nonvictim").Namespace(v1.NamespaceDefault).Priority(highPriority).Node("node1").Req(map[v1.ResourceName]string{
+						v1.ResourceCPU:    "100m",
+						v1.ResourceMemory: "100",
+					}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+				st.MakePod().Name("p1").UID("p1").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Req(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "50m",
+					v1.ResourceMemory: "50",
+				}).Obj(),
+				st.MakePod().Name("p2").UID("p2").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Req(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "50m",
+					v1.ResourceMemory: "50",
+				}).Obj(),
+			},
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Obj(),
+			},
+			filteredNodesStatuses: framework.NewNodeToStatus(map[string]*fwk.Status{
+				"node1": fwk.NewStatus(fwk.Unschedulable),
+			}, fwk.NewStatus(fwk.UnschedulableAndUnresolvable)),
+			features: feature.Features{
+				EnableInPlacePodVerticalScalingSchedulerPreemption: true,
+			},
+			wantResult: framework.NewPostFilterResultWithNominatedNode("node1"),
+			wantStatus: fwk.NewStatus(fwk.Success, "preemption: found potential victims for pod resize on node node1, preempting 1 victims"),
+		},
+		{
+			name: "deferred pod resize preemption reprieves victims with pod-level resources using max(allocated, actual)",
+			pod: withContainerAllocatedResources(
+				st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "100m",
+					v1.ResourceMemory: "100",
+				}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+				map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+			),
+			pods: []*v1.Pod{
+				withContainerAllocatedResources(
+					st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+						v1.ResourceCPU:    "100m",
+						v1.ResourceMemory: "100",
+					}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+				// Victims p1, p2, p3 request 200m/200 at pod level, but only 50m/50 is allocated and in use.
+				// Counting them at max(allocated, actual) means 2 of the 3 victims fit back alongside p.
+				withPodAllocatedResources(
+					st.MakePod().Name("p1").UID("p1").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Resources(v1.ResourceRequirements{Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("200m"),
+						v1.ResourceMemory: resource.MustParse("200"),
+					}}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+				withPodAllocatedResources(
+					st.MakePod().Name("p2").UID("p2").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Resources(v1.ResourceRequirements{Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("200m"),
+						v1.ResourceMemory: resource.MustParse("200"),
+					}}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+				withPodAllocatedResources(
+					st.MakePod().Name("p3").UID("p3").Namespace(v1.NamespaceDefault).Priority(lowPriority).Node("node1").Resources(v1.ResourceRequirements{Requests: v1.ResourceList{
+						v1.ResourceCPU:    resource.MustParse("200m"),
+						v1.ResourceMemory: resource.MustParse("200"),
+					}}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+					map[v1.ResourceName]string{v1.ResourceCPU: "50m", v1.ResourceMemory: "50"},
+				),
+			},
+			nodes: []*v1.Node{
+				st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+					v1.ResourceCPU:    "200m",
+					v1.ResourceMemory: "200",
+				}).Obj(),
+			},
+			filteredNodesStatuses: framework.NewNodeToStatus(map[string]*fwk.Status{
+				"node1": fwk.NewStatus(fwk.Unschedulable),
+			}, fwk.NewStatus(fwk.UnschedulableAndUnresolvable)),
+			features: feature.Features{
+				EnablePodLevelResources:                            true,
+				EnableInPlacePodVerticalScalingSchedulerPreemption: true,
+			},
+			wantResult: framework.NewPostFilterResultWithNominatedNode("node1"),
+			wantStatus: fwk.NewStatus(fwk.Success, "preemption: found potential victims for pod resize on node node1, preempting 1 victims"),
 		},
 	}
 
@@ -567,13 +870,13 @@ func TestPostFilter(t *testing.T) {
 				cs := clientsetfake.NewClientset(&v1.PodList{Items: podItems})
 				informerFactory := informers.NewSharedInformerFactory(cs, 0)
 				podInformer := informerFactory.Core().V1().Pods().Informer()
-				if err := podInformer.GetStore().Add(tt.pod); err != nil {
-					t.Fatal(err)
-				}
 				for i := range tt.pods {
 					if err := podInformer.GetStore().Add(tt.pods[i]); err != nil {
 						t.Fatal(err)
 					}
+				}
+				if err := podInformer.GetStore().Add(tt.pod); err != nil {
+					t.Fatal(err)
 				}
 				pdbInformer := informerFactory.Policy().V1().PodDisruptionBudgets().Informer()
 				for i := range tt.pdbs {
@@ -646,13 +949,39 @@ func TestPostFilter(t *testing.T) {
 					t.Fatal(err)
 				}
 
+				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingSchedulerPreemption, tt.features.EnableInPlacePodVerticalScalingSchedulerPreemption)
 				state := framework.NewCycleState()
 				// Ensure <state> is populated.
 				if _, status, _ := schedFwk.RunPreFilterPlugins(ctx, state, tt.pod); !status.IsSuccess() {
 					t.Errorf("Unexpected PreFilter Status: %v", status)
 				}
 
+				metrics.Register()
+				testRegistry := componentmetrics.NewKubeRegistry()
+				testRegistry.MustRegister(metrics.PreemptionAttempts, metrics.ResizePreemptionAttempts)
+				preemptionAttemptsBefore, _ := testutil.GetCounterMetricValue(metrics.PreemptionAttempts)
+				resizePreemptionAttemptsBefore, _ := testutil.GetCounterMetricValue(metrics.ResizePreemptionAttempts)
+
 				gotResult, gotStatus := p.PostFilter(ctx, state, tt.pod, tt.filteredNodesStatuses)
+
+				preemptionAttemptsAfter, _ := testutil.GetCounterMetricValue(metrics.PreemptionAttempts)
+				resizePreemptionAttemptsAfter, _ := testutil.GetCounterMetricValue(metrics.ResizePreemptionAttempts)
+				if tt.features.EnableInPlacePodVerticalScalingSchedulerPreemption && resourcehelper.IsPodResizeDeferred(tt.pod) {
+					if diff := resizePreemptionAttemptsAfter - resizePreemptionAttemptsBefore; diff != 1 {
+						t.Errorf("Expected ResizePreemptionAttempts delta to be 1, got %v", diff)
+					}
+					if diff := preemptionAttemptsAfter - preemptionAttemptsBefore; diff != 0 {
+						t.Errorf("Expected PreemptionAttempts delta to be 0 for deferred resize pod, got %v", diff)
+					}
+				} else {
+					if diff := preemptionAttemptsAfter - preemptionAttemptsBefore; diff != 1 {
+						t.Errorf("Expected PreemptionAttempts delta to be 1, got %v", diff)
+					}
+					if diff := resizePreemptionAttemptsAfter - resizePreemptionAttemptsBefore; diff != 0 {
+						t.Errorf("Expected ResizePreemptionAttempts delta to be 0 for initial placement pod, got %v", diff)
+					}
+				}
+
 				// As we cannot compare two errors directly due to miss the equal method for how to compare two errors, so just need to compare the reasons.
 				if gotStatus.Code() == fwk.Error {
 					if diff := cmp.Diff(tt.wantStatus.Reasons(), gotStatus.Reasons()); diff != "" {
@@ -678,12 +1007,11 @@ type candidate struct {
 
 func TestDryRunPreemption(t *testing.T) {
 	victimPodWithDRANodeAllocatable := st.MakePod().Name("victimPod").UID("p1").Node("node1").Priority(midPriority).Req(map[v1.ResourceName]string{v1.ResourceCPU: "1"}).Obj()
-	victimPodWithDRANodeAllocatable.Status.NodeAllocatableResourceClaimStatuses = []v1.NodeAllocatableResourceClaimStatus{
+	victimPodWithDRANodeAllocatable.Status.ExtraNodeAllocatableResources = []v1.ExtraNodeAllocatableResource{
 		{
-			ResourceClaimName: "claim-1",
-			Mapping: []v1.NodeAllocatableMappedResources{
-				{Name: v1.ResourceCPU, Quantity: new(resource.MustParse("2"))},
-			},
+			ContainerName: "",
+			Requests:      v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")},
+			Limits:        v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")},
 		},
 	}
 	victimPodStandard := st.MakePod().Name("victimPodStandard").UID("p2").Node("node1").Priority(midPriority).Req(map[v1.ResourceName]string{v1.ResourceCPU: "1"}).Obj()
@@ -2442,7 +2770,11 @@ func TestPodEligibleToPreemptOthers(t *testing.T) {
 		nodes               []string
 		features            feature.Features
 		nominatedNodeStatus *fwk.Status
-		expected            bool
+		// nominationExtensions, if set, is enabled as a plugin with framework.VictimExtensions.
+		nominationExtensions *tf.FakeNominationExtensionsPlugin
+		expected             bool
+		expectedReason       string
+		expectedCalls        []string
 	}{
 		{
 			name:                "Pod with nominated node",
@@ -2513,15 +2845,123 @@ func TestPodEligibleToPreemptOthers(t *testing.T) {
 			features: feature.Features{EnableGenericWorkload: true},
 			expected: false,
 		},
+		{
+			name: "deferred resize pod: lower-priority preemption victim terminating on assigned node",
+			pod: st.MakePod().Name("p").UID("p").Node("node1").Priority(highPriority).
+				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			pods: []*v1.Pod{
+				st.MakePod().Name("v1").UID("v1").Node("node1").Priority(lowPriority).Terminating().
+					Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Obj(),
+			},
+			nodes:    []string{"node1"},
+			features: feature.Features{EnableInPlacePodVerticalScalingSchedulerPreemption: true},
+			expected: false,
+		},
+		{
+			name: "deferred resize pod: higher-priority pod terminating by preemption on assigned node",
+			pod: st.MakePod().Name("p").UID("p").Node("node1").Priority(midPriority).
+				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			pods: []*v1.Pod{
+				st.MakePod().Name("v1").UID("v1").Node("node1").Priority(highPriority).Terminating().
+					Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Obj(),
+			},
+			nodes:    []string{"node1"},
+			features: feature.Features{EnableInPlacePodVerticalScalingSchedulerPreemption: true},
+			expected: true,
+		},
+		{
+			name: "deferred resize pod: lower-priority pod terminating for non-preemption reason on assigned node",
+			pod: st.MakePod().Name("p").UID("p").Node("node1").Priority(highPriority).
+				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			pods: []*v1.Pod{
+				st.MakePod().Name("v1").UID("v1").Node("node1").Priority(lowPriority).Terminating().Obj(),
+			},
+			nodes:    []string{"node1"},
+			features: feature.Features{EnableInPlacePodVerticalScalingSchedulerPreemption: true},
+			expected: true,
+		},
+		{
+			name: "deferred resize pod: no terminating pods on assigned node",
+			pod: st.MakePod().Name("p").UID("p").Node("node1").Priority(highPriority).
+				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			pods: []*v1.Pod{
+				st.MakePod().Name("v1").UID("v1").Node("node1").Priority(lowPriority).Obj(),
+			},
+			nodes:    []string{"node1"},
+			features: feature.Features{EnableInPlacePodVerticalScalingSchedulerPreemption: true},
+			expected: true,
+		},
+		{
+			name: "deferred resize pod with stale nominatedNodeName: checks assigned node instead of nominated node",
+			pod: st.MakePod().Name("p").UID("p").Node("node1").NominatedNodeName("node2").Priority(highPriority).
+				Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj(),
+			pods: []*v1.Pod{
+				st.MakePod().Name("v1").UID("v1").Node("node1").Priority(lowPriority).Terminating().
+					Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Obj(),
+			},
+			nodes:               []string{"node1", "node2"},
+			nominatedNodeStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "pod assigned to different node"),
+			features:            feature.Features{EnableInPlacePodVerticalScalingSchedulerPreemption: true},
+			expected:            false,
+		},
+		{
+			name:                 "VictimExtensions not eligible with nominated node",
+			pod:                  st.MakePod().Name("p").UID("p").Priority(highPriority).NominatedNodeName("node1").Obj(),
+			nodes:                []string{"node1"},
+			features:             feature.Features{EnableDRAPreemption: true},
+			nominatedNodeStatus:  fwk.NewStatus(fwk.Unschedulable),
+			nominationExtensions: &tf.FakeNominationExtensionsPlugin{NotEligibleReason: "still reclaiming"},
+			expected:             false,
+			expectedReason:       "still reclaiming",
+			expectedCalls:        []string{"PodEligibleToPreempt p node1"},
+		},
+		{
+			name:                 "VictimExtensions not eligible without nominated node",
+			pod:                  st.MakePod().Name("p").UID("p").Priority(highPriority).Obj(),
+			features:             feature.Features{EnableDRAPreemption: true},
+			nominationExtensions: &tf.FakeNominationExtensionsPlugin{NotEligibleReason: "still reclaiming"},
+			expected:             false,
+			expectedReason:       "still reclaiming",
+			expectedCalls:        []string{"PodEligibleToPreempt p "},
+		},
+		{
+			name:                 "VictimExtensions eligible",
+			pod:                  st.MakePod().Name("p").UID("p").Priority(highPriority).NominatedNodeName("node1").Obj(),
+			nodes:                []string{"node1"},
+			features:             feature.Features{EnableDRAPreemption: true},
+			nominatedNodeStatus:  fwk.NewStatus(fwk.Unschedulable),
+			nominationExtensions: &tf.FakeNominationExtensionsPlugin{},
+			expected:             true,
+			expectedCalls:        []string{"PodEligibleToPreempt p node1"},
+		},
+		{
+			name:                 "VictimExtensions not asked when the nominated node is unresolvable",
+			pod:                  st.MakePod().Name("p").UID("p").Priority(highPriority).NominatedNodeName("node1").Obj(),
+			nodes:                []string{"node1"},
+			features:             feature.Features{EnableDRAPreemption: true},
+			nominatedNodeStatus:  fwk.NewStatus(fwk.UnschedulableAndUnresolvable),
+			nominationExtensions: &tf.FakeNominationExtensionsPlugin{NotEligibleReason: "still reclaiming"},
+			expected:             true,
+		},
+		{
+			name:                 "VictimExtensions not asked with DRAPreemption disabled",
+			pod:                  st.MakePod().Name("p").UID("p").Priority(highPriority).NominatedNodeName("node1").Obj(),
+			nodes:                []string{"node1"},
+			nominatedNodeStatus:  fwk.NewStatus(fwk.Unschedulable),
+			nominationExtensions: &tf.FakeNominationExtensionsPlugin{NotEligibleReason: "still reclaiming"},
+			expected:             true,
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate,
 				featuregatetesting.FeatureOverrides{
-					features.GenericWorkload:                 test.features.EnableGenericWorkload,
-					features.TopologyAwareWorkloadScheduling: test.features.EnableCompositePodGroup,
-					features.CompositePodGroup:               test.features.EnableCompositePodGroup,
+					features.GenericWorkload:                              test.features.EnableGenericWorkload,
+					features.TopologyAwareWorkloadScheduling:              test.features.EnableCompositePodGroup,
+					features.CompositePodGroup:                            test.features.EnableCompositePodGroup,
+					features.InPlacePodVerticalScalingSchedulerPreemption: test.features.EnableInPlacePodVerticalScalingSchedulerPreemption,
+					features.DRAPreemption:                                test.features.EnableDRAPreemption,
 				})
 			logger, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancel(ctx)
@@ -2551,6 +2991,10 @@ func TestPodEligibleToPreemptOthers(t *testing.T) {
 				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
 				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
 			}
+			if test.nominationExtensions != nil {
+				registeredPlugins = append(registeredPlugins,
+					tf.RegisterPreFilterPlugin(test.nominationExtensions.Name(), tf.NewFakeNominationExtensionsPlugin(test.nominationExtensions)))
+			}
 			cache := internalcache.New(ctx, nil, test.features.EnableGenericWorkload, test.features.EnableCompositePodGroup)
 			for _, pg := range test.podGroups {
 				cache.AddGenericPodGroup(fwk.NewGenericPodGroup(pg))
@@ -2577,8 +3021,17 @@ func TestPodEligibleToPreemptOthers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, _ := pl.PodEligibleToPreemptOthers(ctx, test.pod, test.nominatedNodeStatus); got != test.expected {
+			got, reason := pl.PodEligibleToPreemptOthers(ctx, test.pod, test.nominatedNodeStatus)
+			if got != test.expected {
 				t.Errorf("expected %t, got %t for pod: %s", test.expected, got, test.pod.Name)
+			}
+			if test.expectedReason != "" && reason != test.expectedReason {
+				t.Errorf("expected reason %q, got %q", test.expectedReason, reason)
+			}
+			if test.nominationExtensions != nil {
+				if diff := cmp.Diff(test.expectedCalls, test.nominationExtensions.Calls()); diff != "" {
+					t.Errorf("unexpected VictimExtensions calls (-want, +got):\n%s", diff)
+				}
 			}
 		})
 	}
@@ -3036,10 +3489,302 @@ func TestPreempt(t *testing.T) {
 	}
 }
 
+// TestPreemptNominatedInMemory checks that with the DRAPreemption feature
+// gate, preemption treats a pod as nominated to the node which the scheduler
+// nominated it to in memory, whatever the informer shows: the pod must not
+// preempt again while its victims are terminating on that node, but may
+// preempt once the scheduler cleared that nomination, and plugins with
+// VictimExtensions get asked about that node. Without the gate, only the pod
+// object counts.
+func TestPreemptNominatedInMemory(t *testing.T) {
+	terminatingVictim := st.MakePod().Name("v").UID("v").Namespace(v1.NamespaceDefault).Node("node1").Priority(lowPriority).Req(largeRes).
+		Terminating().Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Obj()
+	runningVictim := st.MakePod().Name("v").UID("v").Namespace(v1.NamespaceDefault).Node("node1").Priority(lowPriority).Req(largeRes).Obj()
+	const notEligible = "not eligible due to a terminating pod on the nominated node."
+
+	for _, tc := range []struct {
+		name          string
+		draPreemption bool
+		// podNominatedNodeName is what the informer shows for the preemptor.
+		podNominatedNodeName string
+		// nominations is what the scheduler set in memory, in this order.
+		nominations []string
+		// victimRunning means that the victim of the earlier preemption on
+		// node1 is not terminating yet.
+		victimRunning bool
+		// notEligibleReason is what the plugin with VictimExtensions
+		// reports, eligible if empty.
+		notEligibleReason string
+		// wantMessage is why the pod must not preempt, empty if it may.
+		wantMessage string
+		wantCalls   []string
+	}{
+		{
+			name:          "nominated-in-memory",
+			draPreemption: true,
+			nominations:   []string{"node1"},
+			wantMessage:   notEligible,
+		},
+		{
+			name:        "nominated-in-memory-without-DRAPreemption",
+			nominations: []string{"node1"},
+		},
+		{
+			name:                 "cleared-in-memory",
+			draPreemption:        true,
+			podNominatedNodeName: "node1",
+			nominations:          []string{"node1", ""},
+			// Plugins get the cleared nomination in memory, not node1, and
+			// learn about the victim, which is terminating already.
+			wantCalls: []string{"PodEligibleToPreempt default/p ", "AssumeVictim default/v"},
+		},
+		{
+			name:                 "cleared-in-memory-without-DRAPreemption",
+			podNominatedNodeName: "node1",
+			nominations:          []string{"node1", ""},
+			wantMessage:          notEligible,
+		},
+		{
+			name:              "victim-extensions-not-eligible",
+			draPreemption:     true,
+			nominations:       []string{"node1"},
+			victimRunning:     true,
+			notEligibleReason: "still reclaiming",
+			wantMessage:       "still reclaiming",
+			wantCalls:         []string{"PodEligibleToPreempt default/p node1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.SchedulerAsyncPreemption: false,
+				features.DRAPreemption:            tc.draPreemption,
+			})
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			victim := terminatingVictim
+			if tc.victimRunning {
+				victim = runningVictim
+			}
+			nominationExtensions := &tf.FakeNominationExtensionsPlugin{NotEligibleReason: tc.notEligibleReason}
+			preemptor := st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Priority(highPriority).Req(veryLargeRes).
+				NominatedNodeName(tc.podNominatedNodeName).Obj()
+			test := newPreemptOnNodeTest(ctx, t, clientsetfake.NewClientset(victim.DeepCopy()), preemptor, victim,
+				tf.RegisterPreFilterPlugin(nominationExtensions.Name(), tf.NewFakeNominationExtensionsPlugin(nominationExtensions)))
+			preemptorInfo, err := framework.NewPodInfo(preemptor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, nodeName := range tc.nominations {
+				test.queue.AddNominatedPod(logger, preemptorInfo, &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: nodeName})
+			}
+
+			_, status := test.plugin.Evaluator.Preempt(ctx, test.cycleState, preemptor, test.nodeToStatus)
+			if tc.wantMessage == "" {
+				if !status.IsSuccess() {
+					t.Errorf("Unexpected preemption status: %v", status)
+				}
+			} else if status.Code() != fwk.Unschedulable || status.Message() != tc.wantMessage {
+				t.Errorf("Unexpected preemption status: %v, want Unschedulable with %q", status, tc.wantMessage)
+			}
+			if diff := cmp.Diff(tc.wantCalls, nominationExtensions.Calls()); diff != "" {
+				t.Errorf("Unexpected calls (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// preemptOnNodeTest is what a test needs to let a pod preempt on a single
+// node through DefaultPreemption.
+type preemptOnNodeTest struct {
+	plugin *DefaultPreemption
+	// queue is the PodNominator of the framework.
+	queue internalqueue.SchedulingQueue
+	// cycleState is the CycleState of the preemptor after PreFilter.
+	cycleState fwk.CycleState
+	// nodeToStatus reports the node as Unschedulable.
+	nodeToStatus *framework.NodeToStatus
+}
+
+// newPreemptOnNodeTest returns DefaultPreemption for preemptor in a cluster
+// with node1, which runs victim. Both pods are in the pod informer. plugins
+// are registered in addition to the plugins which every test needs. Feature
+// gates must be set before calling it.
+func newPreemptOnNodeTest(ctx context.Context, t *testing.T, client *clientsetfake.Clientset, preemptor, victim *v1.Pod, plugins ...tf.RegisterPluginFunc) *preemptOnNodeTest {
+	t.Helper()
+
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	podInformer := informerFactory.Core().V1().Pods().Informer()
+	for _, pod := range []*v1.Pod{preemptor, victim} {
+		if err := podInformer.GetStore().Add(pod.DeepCopy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	node := st.MakeNode().Name("node1").Capacity(veryLargeRes).Obj()
+	snapshot := internalcache.NewSnapshot([]*v1.Pod{victim}, []*v1.Node{node})
+	queue := internalqueue.NewSchedulingQueue(nil, informerFactory)
+	schedFramework, err := tf.NewFramework(ctx,
+		append([]tf.RegisterPluginFunc{
+			tf.RegisterPluginAsExtensions(noderesources.Name, nodeResourcesFitFunc, "Filter", "PreFilter"),
+			tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+			tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		}, plugins...),
+		"",
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithEventRecorder(&events.FakeRecorder{}),
+		frameworkruntime.WithPodNominator(queue),
+		frameworkruntime.WithSnapshotSharedLister(snapshot),
+		frameworkruntime.WithMutableSnapshotLister(snapshot),
+		frameworkruntime.WithInformerFactory(informerFactory),
+		frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+		frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+		frameworkruntime.WithLogger(klog.FromContext(ctx)),
+		frameworkruntime.WithPodActivator(&fakePodActivator{}),
+		frameworkruntime.WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
+			return preemption.NewPreemptionManager(fh, feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate))
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cycleState := framework.NewCycleState()
+	if _, s, _ := schedFramework.RunPreFilterPlugins(ctx, cycleState, preemptor); !s.IsSuccess() {
+		t.Fatalf("Unexpected PreFilter status: %v", s)
+	}
+	pl, err := New(ctx, getDefaultDefaultPreemptionArgs(), schedFramework, feature.NewSchedulerFeaturesFromGates(utilfeature.DefaultFeatureGate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeToStatus := framework.NewDefaultNodeToStatus()
+	nodeToStatus.Set(node.Name, fwk.NewStatus(fwk.Unschedulable))
+	return &preemptOnNodeTest{plugin: pl, queue: queue, cycleState: cycleState, nodeToStatus: nodeToStatus}
+}
+
+// TestPodEligibleToPreemptOthersNominatedInMemory checks that with the
+// DRAPreemption feature gate, PodEligibleToPreemptOthers uses the node that
+// the pod is nominated to in memory also when it is called directly with a
+// pod object that does not show the nomination.
+func TestPodEligibleToPreemptOthersNominatedInMemory(t *testing.T) {
+	victim := st.MakePod().Name("v").UID("v").Namespace(v1.NamespaceDefault).Node("node1").Priority(lowPriority).Req(largeRes).
+		Terminating().Condition(v1.DisruptionTarget, v1.ConditionTrue, v1.PodReasonPreemptionByScheduler).Obj()
+	preemptor := st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Priority(highPriority).Req(veryLargeRes).Obj()
+
+	for _, draPreemption := range []bool{false, true} {
+		t.Run(fmt.Sprintf("DRAPreemption=%v", draPreemption), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.DRAPreemption, draPreemption)
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			test := newPreemptOnNodeTest(ctx, t, clientsetfake.NewClientset(victim.DeepCopy()), preemptor, victim)
+			preemptorInfo, err := framework.NewPodInfo(preemptor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			test.queue.AddNominatedPod(logger, preemptorInfo, &fwk.NominatingInfo{NominatingMode: fwk.ModeOverride, NominatedNodeName: "node1"})
+
+			// The victim of the earlier preemption is terminating on node1.
+			// Without the feature gate, the pod object has no nominated node.
+			eligible, _ := test.plugin.PodEligibleToPreemptOthers(ctx, preemptor, test.nodeToStatus.Get("node1"))
+			if eligible == draPreemption {
+				t.Errorf("Pod eligible to preempt: got %v, want %v", eligible, !draPreemption)
+			}
+		})
+	}
+}
+
 type fakePodActivator struct {
 }
 
 func (f *fakePodActivator) Activate(logger klog.Logger, pods map[string]*v1.Pod) {}
+
+// TestPreemptVictimExtensions checks that preemption asks plugins with
+// VictimExtensions whether the pod may preempt and reports victims once
+// their deletion succeeded, but not when it failed. Preparing the nomination
+// is up to the framework, once PostFilter nominated the pod.
+func TestPreemptVictimExtensions(t *testing.T) {
+	metrics.Register()
+	preemptor := st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Priority(highPriority).Req(veryLargeRes).Obj()
+	victim := st.MakePod().Name("v").UID("v").Namespace(v1.NamespaceDefault).Node("node1").Priority(lowPriority).Req(largeRes).Obj()
+	eligibleCall := "PodEligibleToPreempt default/p "
+	assumeCall := "AssumeVictim default/v"
+
+	for _, tc := range []struct {
+		name            string
+		asyncPreemption bool
+		deleteErr       error
+		wantCalls       []string
+	}{
+		{
+			name:      "sync",
+			wantCalls: []string{eligibleCall, assumeCall},
+		},
+		{
+			name:      "sync-failure",
+			deleteErr: errors.New("injected delete error"),
+			wantCalls: []string{eligibleCall},
+		},
+		{
+			name:            "async",
+			asyncPreemption: true,
+			wantCalls:       []string{eligibleCall, assumeCall},
+		},
+		{
+			name:            "async-failure",
+			asyncPreemption: true,
+			deleteErr:       errors.New("injected delete error"),
+			wantCalls:       []string{eligibleCall},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.SchedulerAsyncPreemption: tc.asyncPreemption,
+				features.DRAPreemption:            true,
+			})
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			nominationExtensions := &tf.FakeNominationExtensionsPlugin{}
+			client := clientsetfake.NewClientset()
+			client.PrependReactor("patch", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, nil
+			})
+			deleted := make(chan []string, 1)
+			client.PrependReactor("delete", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				deleted <- nominationExtensions.Calls()
+				return true, nil, tc.deleteErr
+			})
+			test := newPreemptOnNodeTest(ctx, t, client, preemptor, victim,
+				tf.RegisterPreFilterPlugin(nominationExtensions.Name(), tf.NewFakeNominationExtensionsPlugin(nominationExtensions)))
+
+			if _, status := test.plugin.Evaluator.Preempt(ctx, test.cycleState, preemptor, test.nodeToStatus); status.Code() == fwk.Error && tc.deleteErr == nil {
+				t.Fatalf("Unexpected preemption error: %v", status.AsError())
+			}
+
+			select {
+			case callsAtDeletion := <-deleted:
+				if diff := cmp.Diff([]string{eligibleCall}, callsAtDeletion); diff != "" {
+					t.Errorf("Unexpected calls when the victim got deleted (-want, +got):\n%s", diff)
+				}
+			case <-time.After(wait.ForeverTestTimeout):
+				t.Fatal("victim was not deleted")
+			}
+			// The victim stays in the informer, so the asynchronous
+			// preemption is running until its goroutine is done.
+			if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, wait.ForeverTestTimeout, true /* immediate */, func(context.Context) (bool, error) {
+				return !test.plugin.Executor.IsPodRunningPreemption(preemptor.UID), nil
+			}); err != nil {
+				t.Errorf("Waiting for the end of the preemption: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantCalls, nominationExtensions.Calls()); diff != "" {
+				t.Errorf("Unexpected calls (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
 
 type mockProposedAssignment struct {
 	nodeName   string
@@ -3827,7 +4572,7 @@ func TestPreEnqueue(t *testing.T) {
 			// Trigger preemption. Given custom PreemptPod implementation, the async preemption will not finish until
 			// finishPreemption is closed.
 			if tt.features.EnableGenericWorkload && tt.podToTriggerPreemption.Spec.SchedulingGroup != nil && tt.pgInfo != nil {
-				var pgSchedulingFunc fwk.PodGroupSchedulingFunc = func(_ context.Context) (*fwk.PodGroupAssignments, *fwk.Status) {
+				var pgSchedulingFunc fwk.PodGroupSchedulingFunc = func(_ context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
 					nodeInfo, _ := schedFwk.SnapshotSharedLister().NodeInfos().Get("node1")
 					if len(nodeInfo.GetPods()) == 0 {
 						triggerPodInfo, _ := framework.NewPodInfo(tt.podToTriggerPreemption)
@@ -3850,6 +4595,173 @@ func TestPreEnqueue(t *testing.T) {
 					return nil, fwk.NewStatus(fwk.Unschedulable, "need to preempt")
 				}
 				p.PodGroupPostFilter(ctx, state, tt.pgInfo, pgSchedulingFunc)
+			} else {
+				p.PostFilter(ctx, state, tt.podToTriggerPreemption, filteredNodesStatuses)
+			}
+
+			status := p.PreEnqueue(ctx, tt.podToCheck)
+			close(finishPreemption)
+
+			if diff := cmp.Diff(tt.wantStatus, status); diff != "" {
+				t.Errorf("Unexpected status (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestPreEnqueue_DeferredResizePodGroupMember(t *testing.T) {
+	onePodRes := map[v1.ResourceName]string{v1.ResourcePods: "1"}
+
+	pg1 := st.MakePodGroup().Name("pg1").UID("pg1").Namespace(v1.NamespaceDefault).Priority(highPriority).Obj()
+	podPGroup1 := st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).PodGroupName("pg1").Priority(highPriority).Obj()
+	resizePodGroup1 := st.MakePod().Name("p_resize").UID("p_resize").Namespace(v1.NamespaceDefault).Node("node1").PodGroupName("pg1").Priority(highPriority).
+		Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj()
+
+	tests := []struct {
+		name                   string
+		podToTriggerPreemption *v1.Pod
+		podToCheck             *v1.Pod
+		triggerPodGroup        bool
+		features               feature.Features
+		wantStatus             *fwk.Status
+	}{
+		{
+			name:                   "resize member's own preemption in flight returns UnschedulableAndUnresolvable",
+			podToTriggerPreemption: resizePodGroup1,
+			podToCheck:             resizePodGroup1,
+			triggerPodGroup:        false,
+			features: feature.Features{
+				EnableAsyncPreemption:                              true,
+				EnableGenericWorkload:                              true,
+				EnableInPlacePodVerticalScalingSchedulerPreemption: true,
+			},
+			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "waiting for the preemption for this pod to be finished"),
+		},
+		{
+			name:                   "only its group's preemption in flight returns nil",
+			podToTriggerPreemption: podPGroup1,
+			podToCheck:             resizePodGroup1,
+			triggerPodGroup:        true,
+			features: feature.Features{
+				EnableAsyncPreemption:                              true,
+				EnableGenericWorkload:                              true,
+				EnableInPlacePodVerticalScalingSchedulerPreemption: true,
+			},
+			wantStatus: nil,
+		},
+		{
+			name:                   "gate off falls back to group branch",
+			podToTriggerPreemption: podPGroup1,
+			podToCheck:             resizePodGroup1,
+			triggerPodGroup:        true,
+			features: feature.Features{
+				EnableAsyncPreemption:                              true,
+				EnableGenericWorkload:                              true,
+				EnableInPlacePodVerticalScalingSchedulerPreemption: false,
+			},
+			wantStatus: fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "waiting for the preemption for this pod group to be finished"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:                              tt.features.EnableGenericWorkload,
+				features.InPlacePodVerticalScalingSchedulerPreemption: tt.features.EnableInPlacePodVerticalScalingSchedulerPreemption,
+			})
+			pods := []*v1.Pod{
+				st.MakePod().Name("p1").UID("p1").Namespace(v1.NamespaceDefault).Node("node1").Obj(),
+			}
+			filteredNodesStatuses := framework.NewNodeToStatus(map[string]*fwk.Status{
+				"node1": fwk.NewStatus(fwk.Unschedulable),
+			}, fwk.NewStatus(fwk.UnschedulableAndUnresolvable))
+
+			podItems := []v1.Pod{*pods[0]}
+			cs := clientsetfake.NewClientset(&v1.PodList{Items: podItems})
+			informerFactory := informers.NewSharedInformerFactory(cs, 0)
+			podInformer := informerFactory.Core().V1().Pods().Informer()
+			if err := podInformer.GetStore().Add(tt.podToTriggerPreemption); err != nil {
+				t.Fatal(err)
+			}
+			if err := podInformer.GetStore().Add(pods[0]); err != nil {
+				t.Fatal(err)
+			}
+
+			pgInfo := newPGInfo(pg1, podPGroup1)
+			allPgs := []*v1beta1.PodGroup{pg1}
+			pgInformer := informerFactory.Scheduling().V1alpha3().PodGroups().Informer()
+			if err := pgInformer.GetStore().Add(pg1); err != nil {
+				t.Fatal(err)
+			}
+
+			registeredPlugins := []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterPluginAsExtensions(noderesources.Name, nodeResourcesFitFunc, "Filter", "PreFilter"),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+			}
+			logger, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			cache := internalcache.New(ctx, nil, tt.features.EnableGenericWorkload, false)
+			cache.AddGenericPodGroup(fwk.NewGenericPodGroup(pg1))
+
+			snapshot := internalcache.NewTestSnapshotWithPodGroups(pods, []*v1.Node{st.MakeNode().Name("node1").Capacity(onePodRes).Obj()}, allPgs, nil)
+
+			schedFwk, err := tf.NewFramework(ctx, registeredPlugins, "",
+				frameworkruntime.WithClientSet(cs),
+				frameworkruntime.WithEventRecorder(&events.FakeRecorder{}),
+				frameworkruntime.WithInformerFactory(informerFactory),
+				frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithMutableSnapshotLister(snapshot),
+				frameworkruntime.WithLogger(logger),
+				frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+				frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+				frameworkruntime.WithPodGroupManager(cache),
+				frameworkruntime.WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
+					return preemption.NewPreemptionManager(fh, tt.features)
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			p, err := New(ctx, getDefaultDefaultPreemptionArgs(), schedFwk, tt.features)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			finishPreemption := make(chan struct{})
+			executor := p.Executor.(*preemption.Executor)
+			executor.PreemptPod = func(ctx context.Context, c fwk.PreemptionCandidate, preemptor preemption.ExecutorPreemptor, victim *v1.Pod, pluginName string) (bool, error) {
+				<-finishPreemption
+				return true, nil
+			}
+
+			state := framework.NewCycleState()
+			if _, status, _ := schedFwk.RunPreFilterPlugins(ctx, state, tt.podToTriggerPreemption); !status.IsSuccess() {
+				t.Errorf("Unexpected PreFilter Status: %v", status)
+			}
+
+			if tt.triggerPodGroup {
+				var pgSchedulingFunc fwk.PodGroupSchedulingFunc = func(_ context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
+					nodeInfo, _ := schedFwk.SnapshotSharedLister().NodeInfos().Get("node1")
+					if len(nodeInfo.GetPods()) == 0 {
+						triggerPodInfo, _ := framework.NewPodInfo(tt.podToTriggerPreemption)
+						return &fwk.PodGroupAssignments{
+							ProposedAssignments: []fwk.ProposedAssignment{
+								&mockProposedAssignment{
+									podInfo:    triggerPodInfo,
+									nodeName:   "node1",
+									cycleState: framework.NewCycleState(),
+								},
+							},
+						}, fwk.NewStatus(fwk.Success)
+					}
+					return nil, fwk.NewStatus(fwk.Unschedulable, "need to preempt")
+				}
+				p.PodGroupPostFilter(ctx, state, pgInfo, pgSchedulingFunc)
 			} else {
 				p.PostFilter(ctx, state, tt.podToTriggerPreemption, filteredNodesStatuses)
 			}
@@ -3959,7 +4871,7 @@ func TestDefaultPreemption_PodGroupPostFilter_ErrorWrapping(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			mockSchedulingFunc := func(ctx context.Context) (*fwk.PodGroupAssignments, *fwk.Status) {
+			mockSchedulingFunc := func(ctx context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
 				return nil, fwk.NewStatus(fwk.Unschedulable)
 			}
 
@@ -4087,7 +4999,7 @@ func TestDefaultPreemption_PodGroupPostFilter_InvalidSnapshot(t *testing.T) {
 			}
 
 			preemptorPods := []*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()}
-			mockSchedulingFunc := func(ctx context.Context) (*fwk.PodGroupAssignments, *fwk.Status) {
+			mockSchedulingFunc := func(ctx context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
 				return nil, fwk.NewStatus(fwk.Unschedulable)
 			}
 
@@ -4158,7 +5070,7 @@ func TestDefaultPreemption_PodGroupPostFilter_CompositePodGroup(t *testing.T) {
 	}
 
 	preemptorPods := []*v1.Pod{st.MakePod().Name("p").UID("p").Priority(highPriority).Obj()}
-	mockSchedulingFunc := func(ctx context.Context) (*fwk.PodGroupAssignments, *fwk.Status) {
+	mockSchedulingFunc := func(ctx context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
 		return nil, nil
 	}
 
@@ -4209,7 +5121,7 @@ type mockPodGroupEvaluator struct {
 	status *fwk.Status
 }
 
-func (m *mockPodGroupEvaluator) Preempt(ctx context.Context, state fwk.PodGroupCycleState, pgInfo fwk.PodGroupInfo, podGroupSchedulingFunc fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status) {
+func (m *mockPodGroupEvaluator) Preempt(ctx context.Context, pgInfo fwk.PodGroupInfo, podGroupSchedulingFunc fwk.PodGroupSchedulingFunc) (*fwk.PodGroupPostFilterResult, *fwk.Status) {
 	return nil, m.status
 }
 
@@ -4642,10 +5554,21 @@ func TestDefaultPreemption_PodGroupPostFilter_CustomPreemptionManager(t *testing
 				t.Fatal(err)
 			}
 
-			schedulingFunc := func(ctx context.Context) (*fwk.PodGroupAssignments, *fwk.Status) {
+			outerState := framework.NewCycleState()
+			schedulingFunc := func(ctx context.Context, innerState fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
+				if _, err := outerState.Read(preemption.PodGroupPreemptionStateKey); !errors.Is(err, fwk.ErrNotFound) {
+					t.Errorf("expected outer PodGroupCycleState not to contain %q during schedulingFunc, got err: %v", preemption.PodGroupPreemptionStateKey, err)
+				}
+				if innerState == nil {
+					t.Fatal("expected non-nil inner PodGroupCycleState in schedulingFunc")
+				}
+				if _, err := innerState.Read(preemption.PodGroupPreemptionStateKey); err != nil {
+					t.Errorf("expected inner PodGroupCycleState to contain %q during schedulingFunc, got err: %v", preemption.PodGroupPreemptionStateKey, err)
+				}
 				var assignments []fwk.ProposedAssignment
 				for _, preemptorPod := range preemptorPods {
 					cs := framework.NewCycleState()
+					cs.SetPodGroupCycleState(innerState)
 					if _, s, _ := schedFwk.RunPreFilterPlugins(ctx, cs, preemptorPod); !s.IsSuccess() {
 						return nil, s
 					}
@@ -4659,8 +5582,7 @@ func TestDefaultPreemption_PodGroupPostFilter_CustomPreemptionManager(t *testing
 				return &fwk.PodGroupAssignments{ProposedAssignments: assignments}, nil
 			}
 
-			state := framework.NewCycleState()
-			postFilterResult, status := pl.PodGroupPostFilter(ctx, state, pgInfo, schedulingFunc)
+			postFilterResult, status := pl.PodGroupPostFilter(ctx, outerState, pgInfo, schedulingFunc)
 			if status.Code() != tt.expectedStatus.Code() {
 				t.Fatalf("Expected status %s, got %s", tt.expectedStatus.Code(), status.Code())
 			}
@@ -5056,4 +5978,180 @@ func TestDefaultPreemption_PodGroupPreemptionRankNodes_CustomPreemptionManager(t
 			compareVictimSets:  compareByTotalPodPriority,
 		}
 	})
+}
+
+func TestSelectVictimsOnNode_DeferredResizeAtMaxPods(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	fts := feature.Features{
+		EnableInPlacePodVerticalScalingSchedulerPreemption: true,
+	}
+
+	// Node has pod capacity of 2 and already hosts both the resizing pod and a lower-priority pod.
+	// Together their resource requests (100m + 100m = 200m) fit within node capacity, so reprieve
+	// must not fail with "Too many pods" or evict the lower-priority pod for pod count alone.
+	node := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "200m",
+		v1.ResourceMemory: "200",
+		v1.ResourcePods:   "2",
+	}).Obj()
+
+	resizingPod := st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "100m",
+		v1.ResourceMemory: "100",
+	}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj()
+
+	victimPod := st.MakePod().Name("p1").UID("p1").Namespace(v1.NamespaceDefault).Node("node1").Priority(lowPriority).Req(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "100m",
+		v1.ResourceMemory: "100",
+	}).Obj()
+
+	cs := clientsetfake.NewClientset(resizingPod, victimPod, node)
+	informerFactory := informers.NewSharedInformerFactory(cs, 0)
+	registeredPlugins := []tf.RegisterPluginFunc{
+		tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+		tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		tf.RegisterPluginAsExtensions(noderesources.Name, frameworkruntime.FactoryAdapter(fts, noderesources.NewFit), "Filter", "PreFilter"),
+	}
+
+	cache := internalcache.New(ctx, nil, false, false)
+	snapshot := internalcache.NewTestSnapshotWithPodGroups([]*v1.Pod{resizingPod, victimPod}, []*v1.Node{node}, nil, nil)
+
+	schedFwk, err := tf.NewFramework(
+		ctx,
+		registeredPlugins, "",
+		frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+		frameworkruntime.WithSnapshotSharedLister(snapshot),
+		frameworkruntime.WithMutableSnapshotLister(snapshot),
+		frameworkruntime.WithInformerFactory(informerFactory),
+		frameworkruntime.WithLogger(logger),
+		frameworkruntime.WithPodGroupManager(cache),
+		frameworkruntime.WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
+			return preemption.NewPreemptionManager(fh, fts)
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cycleState := framework.NewCycleState()
+	if _, status, _ := schedFwk.RunPreFilterPlugins(ctx, cycleState, resizingPod); !status.IsSuccess() {
+		t.Fatalf("Unexpected PreFilter status: %v", status)
+	}
+
+	pl, err := New(ctx, getDefaultDefaultPreemptionArgs(), schedFwk, fts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	informerFactory.Start(ctx.Done())
+	informerFactory.WaitForCacheSync(ctx.Done())
+
+	nodeInfo, err := snapshot.NodeInfos().Get("node1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	allPossibleVictims, err := pl.Evaluator.GetVictimsOnNode(ctx, nodeInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotPods, _, gotStatus := pl.SelectVictimsOnNode(ctx, cycleState.Clone(), resizingPod, nodeInfo, allPossibleVictims, nil)
+	if !gotStatus.IsSuccess() {
+		t.Fatalf("Expected SelectVictimsOnNode to succeed, got: %v", gotStatus)
+	}
+	if len(gotPods) != 0 {
+		t.Errorf("Expected 0 victims evicted for pod count alone at max pod capacity, got: %v", gotPods)
+	}
+}
+
+func TestPostFilter_ResolvedDeferredResize(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	fts := feature.Features{
+		EnableInPlacePodVerticalScalingSchedulerPreemption: true,
+	}
+
+	node := st.MakeNode().Name("node1").Capacity(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "200m",
+		v1.ResourceMemory: "200",
+	}).Obj()
+
+	// The cycle's pod snapshot is still Deferred, but the informer lister has the resolved pod (no longer Deferred).
+	cyclePod := st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "200m",
+		v1.ResourceMemory: "200",
+	}).Condition(v1.PodResizePending, v1.ConditionTrue, v1.PodReasonDeferred).Obj()
+
+	listerPod := st.MakePod().Name("p").UID("p").Namespace(v1.NamespaceDefault).Node("node1").Priority(highPriority).Req(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "100m",
+		v1.ResourceMemory: "100",
+	}).Obj()
+
+	victimPod := st.MakePod().Name("p1").UID("p1").Namespace(v1.NamespaceDefault).Node("node1").Priority(lowPriority).Req(map[v1.ResourceName]string{
+		v1.ResourceCPU:    "100m",
+		v1.ResourceMemory: "100",
+	}).Obj()
+
+	cs := clientsetfake.NewClientset(listerPod, victimPod, node)
+	informerFactory := informers.NewSharedInformerFactory(cs, 0)
+	registeredPlugins := []tf.RegisterPluginFunc{
+		tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+		tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+		tf.RegisterPluginAsExtensions(noderesources.Name, frameworkruntime.FactoryAdapter(fts, noderesources.NewFit), "Filter", "PreFilter"),
+	}
+
+	cache := internalcache.New(ctx, nil, false, false)
+	snapshot := internalcache.NewTestSnapshotWithPodGroups([]*v1.Pod{cyclePod, victimPod}, []*v1.Node{node}, nil, nil)
+
+	schedFwk, err := tf.NewFramework(
+		ctx,
+		registeredPlugins, "",
+		frameworkruntime.WithClientSet(cs),
+		frameworkruntime.WithEventRecorder(&events.FakeRecorder{}),
+		frameworkruntime.WithPodNominator(internalqueue.NewSchedulingQueue(nil, informerFactory)),
+		frameworkruntime.WithSnapshotSharedLister(snapshot),
+		frameworkruntime.WithMutableSnapshotLister(snapshot),
+		frameworkruntime.WithInformerFactory(informerFactory),
+		frameworkruntime.WithLogger(logger),
+		frameworkruntime.WithPodGroupManager(cache),
+		frameworkruntime.WithPreemptionManager(func(fh fwk.Handle) fwk.PreemptionManager {
+			return preemption.NewPreemptionManager(fh, fts)
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pl, err := New(ctx, getDefaultDefaultPreemptionArgs(), schedFwk, fts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	informerFactory.Start(ctx.Done())
+	informerFactory.WaitForCacheSync(ctx.Done())
+
+	cycleState := framework.NewCycleState()
+	if _, status, _ := schedFwk.RunPreFilterPlugins(ctx, cycleState, cyclePod); !status.IsSuccess() {
+		t.Fatalf("Unexpected PreFilter status: %v", status)
+	}
+
+	filteredNodesStatuses := framework.NewNodeToStatus(map[string]*fwk.Status{
+		"node1": fwk.NewStatus(fwk.Unschedulable),
+	}, fwk.NewStatus(fwk.UnschedulableAndUnresolvable))
+
+	gotResult, gotStatus := pl.PostFilter(ctx, cycleState, cyclePod, filteredNodesStatuses)
+	if gotStatus.Code() != fwk.Unschedulable {
+		t.Fatalf("Expected PostFilter to return Unschedulable when lister pod is resolved, got: %v", gotStatus)
+	}
+	if gotResult != nil {
+		t.Errorf("Expected nil PostFilterResult, got: %+v", gotResult)
+	}
+	if _, err := cs.CoreV1().Pods(victimPod.Namespace).Get(ctx, victimPod.Name, metav1.GetOptions{}); err != nil {
+		t.Errorf("Expected victim pod not to be preempted, got error: %v", err)
+	}
 }

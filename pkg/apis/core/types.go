@@ -2940,6 +2940,22 @@ type Container struct {
 	// If set, the fields of SecurityContext override the equivalent fields of PodSecurityContext.
 	// +optional
 	SecurityContext *SecurityContext
+	// HostCgroupNamespace specifies whether the container uses the host's cgroup namespace.
+	// If true, the container shares the cgroup namespace with the host, so cgroups
+	// other than the container's own cgroup are visible to the container.
+	// If false, a new cgroup namespace rooted at the container's own cgroup is created
+	// for the container.
+	// If unset, the container runtime selects the behavior.
+	// Must not be set to true when the pod uses user namespaces (spec.hostUsers is false).
+	// Must not be set to true with securityContext.cgroupOptions.mountMode set to ReadWrite,
+	// unless securityContext.privileged is true.
+	// Must not be set when spec.os.name is windows.
+	// The runtime handler must support cgroup namespaces, otherwise the container will
+	// fail to start.
+	// Cannot be updated.
+	// +featureGate=CgroupNamespacesSupport
+	// +optional
+	HostCgroupNamespace *bool
 
 	// Variables for interactive containers, these have very specialized use-cases (e.g. debugging)
 	// and shouldn't be used for general purpose containers.
@@ -3399,6 +3415,11 @@ const (
 	// If both PodResizePending and PodResizeInProgress are set, it means that a new resize was
 	// requested in the middle of a previous pod resize that is still in progress.
 	PodResizeInProgress PodConditionType = "PodResizeInProgress"
+	// SchedulerEvaluationCompleted indicates that the scheduler has completed its evaluation
+	// (and any required preemption) for a deferred resize of an already-scheduled pod.
+	// This condition is only ever set with status True. Rather than transitioning to False, it is
+	// removed by the kubelet once it re-evaluates the resize, or if the resize is no longer deferred.
+	SchedulerEvaluationCompleted PodConditionType = "SchedulerEvaluationCompleted"
 	// AllContainersRestarting indicates that all containers of the pod is being restarted.
 	AllContainersRestarting PodConditionType = "AllContainersRestarting"
 )
@@ -3581,6 +3602,23 @@ const (
 	// parameters such as nameservers and search paths should be defined via
 	// DNSConfig.
 	DNSNone DNSPolicy = "None"
+)
+
+// PodNetwork selects whether a pod is attached to the pod network.
+type PodNetwork string
+
+const (
+	// PodNetworkDefault attaches the pod to the pod network (the network that
+	// Kubernetes connects every pod to unless the pod opts out). The container
+	// runtime performs its configured network plumbing and the pod is assigned
+	// pod IPs. This is the historical behavior (for non-hostNetwork pods).
+	PodNetworkDefault PodNetwork = "Default"
+
+	// PodNetworkIsolated does not attach the pod to the pod network. The pod gets
+	// an isolated network namespace with only the loopback interface
+	// configured. The pod's podIPs are left unset and the pod is never
+	// selected into Services.
+	PodNetworkIsolated PodNetwork = "Isolated"
 )
 
 // NodeSelector represents the union of the results of one or more label queries
@@ -3996,6 +4034,8 @@ type PodSpec struct {
 	// Use the host's network namespace.  If this option is set, the ports that will be
 	// used must be specified.
 	// Optional: Default to false
+	// When true, PodNetwork may not be set: the pod has no network namespace
+	// of its own.
 	// +optional
 	HostNetwork bool
 	// Use the host's pid namespace.
@@ -4143,6 +4183,7 @@ type PodSpec struct {
 	// - spec.containers[*].securityContext.procMount
 	// - spec.containers[*].securityContext.runAsUser
 	// - spec.containers[*].securityContext.runAsGroup
+	// - spec.containers[*].securityContext.cgroupOptions
 	// +optional
 	OS *PodOS
 
@@ -4242,6 +4283,19 @@ type PodSpec struct {
 	// +featureGate=EvictionRequestAPI
 	// +optional
 	EvictionResponders []EvictionResponder
+
+	// PodNetwork selects whether a non-hostNetwork pod is attached to the pod network.
+	// "Default" attaches the pod to the pod network. "Isolated" gives
+	// the pod an isolated network namespace with only the loopback interface
+	// configured, not attached to the pod network.
+	// This field must be unset if hostNetwork is true. For non-hostNetwork
+	// pods, this behaves as if it was set to "Default" if it is not set.
+	// If a pod is "Isolated", hostPort and network-based probes and lifecycle
+	// handlers are not allowed.
+	// This field is immutable on Pods.
+	// +featureGate=NetworkIsolatedPods
+	// +optional
+	PodNetwork *PodNetwork
 }
 
 // PodResourceClaim references exactly one ResourceClaim through a ClaimSource.
@@ -4808,6 +4862,10 @@ type EphemeralContainerCommon struct {
 	// If set, the fields of SecurityContext override the equivalent fields of PodSecurityContext.
 	// +optional
 	SecurityContext *SecurityContext
+	// HostCgroupNamespace is not allowed for ephemeral containers.
+	// +featureGate=CgroupNamespacesSupport
+	// +optional
+	HostCgroupNamespace *bool
 
 	// Variables for interactive containers, these have very specialized use-cases (e.g. debugging)
 	// and shouldn't be used for general purpose containers.
@@ -4878,9 +4936,28 @@ type EvictionResponder struct {
 	Priority *int32
 }
 
+// PodVolumeHostPhase represents the host preparation phase of a volume mounted to a pod.
+type PodVolumeHostPhase string
+
+const (
+	// PodVolumeHostPending indicates that the volume has been added to pod.Spec.Volumes,
+	// and is waiting node allocation or host preparation/mounting by VolumeManager.
+	PodVolumeHostPending PodVolumeHostPhase = "Pending"
+
+	// PodVolumeHostMounted indicates that VolumeManager has successfully prepared and
+	// mounted the volume on the node host (marked ready in ActualStateOfWorld).
+	PodVolumeHostMounted PodVolumeHostPhase = "HostMounted"
+
+	// PodVolumeHostUnmounting indicates that volume removal has been admitted and allocated
+	// by Kubelet, and Kubelet is waiting for any removed containers referencing the volume to
+	// terminate and tearing down the host mount.
+	PodVolumeHostUnmounting PodVolumeHostPhase = "Unmounting"
+)
+
 // PodVolumeStatus represents the status of an individual volume used by a pod.
 type PodVolumeStatus struct {
-	// name matches an entry in pod.spec.volumes.
+	// name matches an entry in pod.spec.volumes, or the name of a dynamically removed
+	// volume that is still unmounting on the node.
 	// +required
 	Name string
 	// healthStatus contains health reported by the CSI node plugin for this volume
@@ -4889,6 +4966,14 @@ type PodVolumeStatus struct {
 	// +featureGate=CSIVolumeHealth
 	// +optional
 	HealthStatus *VolumeHealthStatus
+	// hostPhase represents the host-level preparation phase of the volume:
+	// Pending, HostMounted, Unmounting. Currently populated only for node-local
+	// ephemeral volume types supported for dynamic updates (configMap, secret,
+	// projected, emptyDir, and image).
+	// This is an alpha field and requires enabling the DynamicNodeLocalEphemeralVolumes feature gate.
+	// +featureGate=DynamicNodeLocalEphemeralVolumes
+	// +optional
+	HostPhase PodVolumeHostPhase
 }
 
 // PodStatus represents information about the status of a pod. Status may trail the actual
@@ -4999,33 +5084,43 @@ type PodStatus struct {
 	// +optional
 	ExtendedResourceClaimStatus *PodExtendedResourceClaimStatus
 
-	// AllocatedResources is the total requests allocated for this pod by the node.
+	// AllocatedResources is the total requests allocated for this pod by the node, including pod.spec.overhead.
 	// If pod-level requests are not set, this will be the total requests aggregated
-	// across containers in the pod.
+	// across containers in the pod, plus pod.spec.overhead if specified.
 	// +featureGate=InPlacePodLevelResourcesVerticalScaling
 	// +optional
 	AllocatedResources ResourceList
 
 	// Resources represents the compute resource requests and limits that have been
-	// applied at the pod level
+	// applied at the pod level if pod-level requests or limits are set in
+	// PodSpec.Resources, plus pod.spec.overhead if specified (for limits, only added
+	// to non-zero limits; kubelets prior to v1.38 may omit overhead from memory and
+	// hugepages requests when set in PodSpec.Resources).
 	// +featureGate=InPlacePodLevelResourcesVerticalScaling
 	// +optional
 	Resources *ResourceRequirements
 
-	// NodeAllocatableResourceClaimStatuses contains the status of node-allocatable resources
-	// that were allocated for this pod through DRA claims. This includes resources currently
-	// reported in v1.Node `status.allocatable` that are not extended resources
-	// (see https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#extended-resources).
-	// Examples include "cpu", "memory", "ephemeral-storage", and hugepages.
+	// ExtraNodeAllocatableResources lists node allocatable resources that the pod and its containers
+	// use in addition to their spec, for example for the devices allocated to the pod's DRA claims.
+	// The scheduler sets them before it binds the pod. Allowed are the resources that v1.Node reports
+	// in `status.allocatable` that are not extended resources
+	// (see https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#extended-resources),
+	// such as "cpu", "memory", "ephemeral-storage", and "hugepages-<size>".
+	//
+	// The list has one pod entry, with an empty containerName, and at most one entry for each init
+	// or regular container. The pod's total footprint is its spec plus the pod entry, so the pod entry
+	// must cover what the container entries add to the peak of the spec, across the init, sidecar,
+	// and regular containers. For resources that the pod level resources (`spec.resources`) set, that
+	// value is the footprint and must already include the extra resources.
 	// +featureGate=DRANodeAllocatableResources
 	// +optional
 	// +listType=map
-	// +listMapKey=resourceClaimName
-	NodeAllocatableResourceClaimStatuses []NodeAllocatableResourceClaimStatus
+	// +listMapKey=containerName
+	ExtraNodeAllocatableResources []ExtraNodeAllocatableResource
 
 	// VolumeStatuses contains the status of individual volumes used by this pod.
-	// This is an alpha field and requires enabling the CSIVolumeHealth feature gate.
-	// +featureGate=CSIVolumeHealth
+	// This is an alpha field and requires enabling the CSIVolumeHealth or DynamicNodeLocalEphemeralVolumes feature gate.
+	// +featureGate=CSIVolumeHealth,DynamicNodeLocalEphemeralVolumes
 	// +optional
 	// +patchMergeKey=name
 	// +patchStrategy=merge
@@ -5846,7 +5941,7 @@ type NodeSpec struct {
 	DoNotUseExternalID string
 
 	// PodPreemptionPolicy controls the node-level preemption behaviors for pods on this node.
-	// This is an alpha field and requires enabling the InPlacePodVerticalScalingSchedulerPreemption feature gate.
+	// This is a beta field and requires the InPlacePodVerticalScalingSchedulerPreemption feature gate to be enabled (enabled by default).
 	// +featureGate=InPlacePodVerticalScalingSchedulerPreemption
 	// +optional
 	PodPreemptionPolicy *NodePodPreemptionPolicy
@@ -5855,7 +5950,7 @@ type NodeSpec struct {
 // NodePodPreemptionPolicy defines the node-level policies governing preemption for pods on this node.
 type NodePodPreemptionPolicy struct {
 	// DisableResizePreemption lists the owners that have requested to disable scheduler and Kubelet preemption for in-place pod resize on this node.
-	// This is an alpha field and requires enabling the InPlacePodVerticalScalingSchedulerPreemption feature gate.
+	// This is a beta field and requires the InPlacePodVerticalScalingSchedulerPreemption feature gate to be enabled (enabled by default).
 	// +optional
 	DisableResizePreemption []string
 }
@@ -5917,6 +6012,11 @@ type NodeRuntimeHandlerFeatures struct {
 	// UserNamespaces is set to true if the runtime handler supports UserNamespaces, including for volumes.
 	// +optional
 	UserNamespaces *bool
+	// CgroupNamespaces is set to true if the runtime handler supports specifying
+	// whether to use the host cgroup namespace for privileged and non-privileged containers.
+	// +featureGate=CgroupNamespacesSupport
+	// +optional
+	CgroupNamespaces *bool
 }
 
 // NodeRuntimeHandler is a set of runtime handler information.
@@ -6275,6 +6375,17 @@ const (
 	ResourceStorage ResourceName = "storage"
 	// Local ephemeral storage, in bytes. (500Gi = 500GiB = 500 * 1024 * 1024 * 1024)
 	ResourceEphemeralStorage ResourceName = "ephemeral-storage"
+	// Swap limit, in bytes. Only valid in limits (containers[*].resources.limits.swap
+	// and pod.spec.resources.limits.swap); requests.swap is forbidden.
+	ResourceSwap ResourceName = "swap"
+	// PID limit for a pod (integer count of processes).
+	// ResourcePID is a pod-level PID limit set via spec.resources.limits.pids.
+	// Valid range: 128-16384. Only limits are accepted; requests.pids is
+	// forbidden. The effective limit enforced by the kubelet is
+	// min(node podPidsLimit, pod pid limit). Requires the PerPodPIDLimit
+	// feature gate and cgroupsv2.
+	// When omitted, the node-level --pod-pids-limit applies.
+	ResourcePID ResourceName = "pids"
 )
 
 const (
@@ -7314,7 +7425,39 @@ type SecurityContext struct {
 	// Note that this field cannot be set when spec.os.name is windows.
 	// +optional
 	AppArmorProfile *AppArmorProfile
+	// cgroupOptions holds the cgroup options for this container.
+	// If mountMode is specified, the scheduler only places the pod on a node
+	// whose status.declaredFeatures includes CgroupOptions.
+	// (Alpha) This field requires the CgroupOptions feature gate to be enabled.
+	// This field cannot be set for ephemeral containers or when spec.os.name is windows.
+	// +featureGate=CgroupOptions
+	// +optional
+	CgroupOptions *CgroupOptions
 }
+
+// CgroupOptions defines options for cgroup filesystem access.
+type CgroupOptions struct {
+	// mountMode controls how the cgroup filesystem is mounted in the container.
+	// Valid values are "ReadOnly" and "ReadWrite". If not specified, the
+	// container runtime's default mount mode is used.
+	// The kubelet refuses to create a container with an unrecognized value.
+	// "ReadOnly" cannot be set when the container's privileged field is true.
+	// "ReadWrite" cannot be set when spec.hostNetwork is true and
+	// spec.hostUsers is false.
+	// +optional
+	MountMode *CgroupMountMode
+}
+
+// CgroupMountMode defines how the cgroup filesystem is mounted in a container.
+// +enum
+type CgroupMountMode string
+
+const (
+	// CgroupMountModeReadOnly mounts the cgroup filesystem read-only.
+	CgroupMountModeReadOnly CgroupMountMode = "ReadOnly"
+	// CgroupMountModeReadWrite mounts the cgroup filesystem read-write.
+	CgroupMountModeReadWrite CgroupMountMode = "ReadWrite"
+)
 
 // ProcMountType defines the type of proc mount
 type ProcMountType string
@@ -7610,62 +7753,57 @@ type ImageVolumeSource struct {
 	PullPolicy PullPolicy
 }
 
-// NodeAllocatableResourceClaimStatus describes the status of node allocatable resources allocated via DRA.
-type NodeAllocatableResourceClaimStatus struct {
-	// ResourceClaimName is the resource claim referenced by the pod that resulted in this node allocatable resource allocation.
+// ExtraNodeAllocatableResource describes node allocatable resources that are added to the
+// resources of a pod or of one of its containers.
+//
+// A list that is not empty must satisfy:
+//   - It has exactly one pod entry (empty containerName).
+//   - Each container entry names an init or regular container.
+//   - No two entries have the same containerName.
+//   - In each entry, requests must not exceed limits for the resources that have both.
+//   - The sum of the requests of the regular and sidecar container entries must not exceed the
+//     pod entry's requests.
+//   - The limits of each regular and sidecar container entry must not exceed the pod entry's limits
+//     for the resources that the pod entry limits.
+//
+// Non-restartable init container entries are not checked against the pod entry, because the spec
+// of the containers that run after them may already cover them.
+//
+// For DRA, the scheduler fills the entries from the `nodeAllocatableResources` of the devices
+// allocated to the pod's claims:
+//   - Each container entry, summed over the devices that the container uses:
+//     `overhead.perContainer` in requests, and `mapping` + `overhead.perPod` +
+//     `overhead.perContainer` in limits.
+//   - The pod entry: `mapping` + `overhead.perPod`, summed over all devices, plus what the
+//     container entries' requests add to the peak of the spec requests and limits.
+//
+// A container can use all the resources of its devices, while the pod entry caps the extra
+// resources that the containers use together.
+type ExtraNodeAllocatableResource struct {
+	// ContainerName is the name of the init or regular container that these resources are added to.
+	// An empty name marks the pod entry, whose requests and limits apply to the entire pod.
 	// +required
-	ResourceClaimName string
-	// Containers lists the names of all containers in this pod that reference the claim.
+	ContainerName string
+	// Requests are added to the requests of the pod or container, as described in ContainerName.
+	// A resource that is missing from requests counts as zero; it is not defaulted from limits.
+	// The kubelet applies them as follows:
+	// - Pod cgroup: the requests of the pod entry are added to the aggregate of the containers'
+	//   spec requests, unless the pod level resources (`spec.resources`) set the resource. That value
+	//   is then used as is and must already include the extra resources.
+	// - Container cgroup: the requests of the container entry are added to the container's spec
+	//   requests.
 	// +optional
-	// +listType=set
-	Containers []string
-	// Mapping contains allocations through devices mapped in `device.nodeAllocatableResources.mapping`.
-	// This is used by kubelet for pod level and container level cgroup enforcement.
-	// +optional
-	// +listType=map
-	// +listMapKey=name
-	Mapping []NodeAllocatableMappedResources
-	// Overhead contains allocations through devices mapped in `device.nodeAllocatableResources.overhead`.
-	// This is used by kubelet for pod level and container level cgroup enforcement.
-	// +optional
-	// +listType=map
-	// +listMapKey=name
-	Overhead []NodeAllocatableOverheadResources
-}
-
-// NodeAllocatableMappedResources describes mapped node allocatable resource allocations.
-type NodeAllocatableMappedResources struct {
-	// Name is the name of the resource (e.g., cpu, memory).
+	Requests ResourceList
+	// Limits are added to the limits of the pod or container, as described in ContainerName.
+	// The kubelet applies them as follows:
+	// - Pod cgroup: the limits of the pod entry are added to the aggregate of the containers' spec
+	//   limits when they are set, unless the pod level resources (`spec.resources`) set the resource.
+	//   That value is then used as is and must already include the extra resources.
+	// - Container cgroup: the limits of the container entry are added to the container's spec limits.
+	//   For cpu and memory only when the container spec sets a limit; for hugepages also when it does
+	//   not, unless the pod level resources (`spec.resources`) set a hugepages limit.
+	// - Ephemeral-storage is not enforced through cgroups. The limits are added to the container's
+	//   and the pod's limits that kubelet eviction uses, when the spec sets one.
 	// +required
-	Name ResourceName
-	// Quantity is the total node allocatable resource capacity allocated for the claim.
-	// This claim's allocated devices is shared by all the containers referencing the claim.
-	// Kubelet adds this value to both requests and limits at the pod-level cgroup, and to limits at the container-level cgroup for each container referencing the claim.
-	// +required
-	Quantity *resource.Quantity
-}
-
-// NodeAllocatableOverheadResources describes auxiliary overhead resource allocations.
-type NodeAllocatableOverheadResources struct {
-	// Name is the name of the resource (e.g., cpu, memory).
-	// +required
-	Name ResourceName
-	// PerPod is the flat overhead quantity allocated per pod.
-	// Adding to each container limit allows individual containers to utilize the overhead, while the parent pod-level cgroup limit caps the total usage at the pod boundary where the overhead is accounted for exactly once.
-	// At least one of PerPod or PerContainer must be specified. Specifying neither is an invalid configuration.
-	// +optional
-	PerPod *resource.Quantity
-	// PerContainer is the variable overhead quantity applied for each container referencing the claim.
-	// The container references are recorded in `nodeAllocatableResourceClaimStatuses.containers`.
-	// The total overhead quantity allocated for the claim is computed as:
-	// Quantity = PerPod + (PerContainer * NumReferences)
-	// Kubelet accounts for this overhead in cgroups:
-	// - Pod-level cgroup (requests and limits): Kubelet adds PerPod + (PerContainer * NumReferences).
-	// - Container-level cgroup (limits only): Kubelet adds PerPod + PerContainer for each referencing container.
-	// This allows any single container to access the pod-level overhead, while the parent cgroup caps the total usage to account for PerPod exactly once.
-	// At least one of PerPod or PerContainer must be specified. Specifying neither is an invalid configuration.
-	// PerContainer overhead of a claim referenced by a non-restartable init container is counted towards
-	// the pod's peak resource calculation (see Pod `spec.initContainers`), not for the pod's entire duration.
-	// +optional
-	PerContainer *resource.Quantity
+	Limits ResourceList
 }

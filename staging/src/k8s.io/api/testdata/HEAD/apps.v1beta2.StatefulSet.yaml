@@ -253,6 +253,7 @@ spec:
           secretRef:
             name: nameValue
             optional: true
+        hostCgroupNamespace: true
         image: imageValue
         imagePullPolicy: imagePullPolicyValue
         lifecycle:
@@ -380,6 +381,8 @@ spec:
             - addValue
             drop:
             - dropValue
+          cgroupOptions:
+            mountMode: mountModeValue
           privileged: true
           procMount: procMountValue
           readOnlyRootFilesystem: true
@@ -496,6 +499,7 @@ spec:
           secretRef:
             name: nameValue
             optional: true
+        hostCgroupNamespace: true
         image: imageValue
         imagePullPolicy: imagePullPolicyValue
         lifecycle:
@@ -623,6 +627,8 @@ spec:
             - addValue
             drop:
             - dropValue
+          cgroupOptions:
+            mountMode: mountModeValue
           privileged: true
           procMount: procMountValue
           readOnlyRootFilesystem: true
@@ -745,6 +751,7 @@ spec:
           secretRef:
             name: nameValue
             optional: true
+        hostCgroupNamespace: true
         image: imageValue
         imagePullPolicy: imagePullPolicyValue
         lifecycle:
@@ -872,6 +879,8 @@ spec:
             - addValue
             drop:
             - dropValue
+          cgroupOptions:
+            mountMode: mountModeValue
           privileged: true
           procMount: procMountValue
           readOnlyRootFilesystem: true
@@ -948,6 +957,7 @@ spec:
         name: nameValue
       overhead:
         overheadKey: "0"
+      podNetwork: podNetworkValue
       preemptionPolicy: preemptionPolicyValue
       priority: 25
       priorityClassName: priorityClassNameValue

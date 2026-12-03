@@ -3175,6 +3175,54 @@ func TestScorePlacementPodGroupAssignments(t *testing.T) {
 	}
 }
 
+type stateInspectingFilterPlugin struct {
+	fakePodGroupPlugin
+	mu             sync.Mutex
+	observedValues map[string]string
+	observedPGMode map[string]bool
+}
+
+type unsupportedPodGroupCycleState struct {
+	fwk.PodGroupCycleState
+}
+
+const testInnerStateKey fwk.StateKey = "testInnerStateKey"
+
+type testInnerStateData struct {
+	val string
+}
+
+func (d *testInnerStateData) Clone() fwk.StateData {
+	return &testInnerStateData{val: d.val}
+}
+
+func (p *stateInspectingFilterPlugin) Filter(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) *fwk.Status {
+	var observedVal string
+	var hasVal bool
+	for pgState := state.GetPodGroupCycleState(); pgState != nil; {
+		if data, err := pgState.Read(testInnerStateKey); err == nil {
+			observedVal = data.(*testInnerStateData).val
+			hasVal = true
+			break
+		}
+		parentPlacement := pgState.GetParentPlacementCycleState()
+		if parentPlacement == nil {
+			break
+		}
+		pgState = parentPlacement.GetPodGroupCycleState()
+	}
+
+	p.mu.Lock()
+	if p.observedPGMode != nil {
+		p.observedPGMode[pod.Name] = state.IsPodGroupSchedulingCycle()
+	}
+	if p.observedValues != nil && hasVal {
+		p.observedValues[pod.Name] = observedVal
+	}
+	p.mu.Unlock()
+	return p.fakePodGroupPlugin.Filter(ctx, state, pod, nodeInfo)
+}
+
 func TestBuildPodGroupSchedulingFunc(t *testing.T) {
 	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
 		features.TopologyAwareWorkloadScheduling: true,
@@ -3278,8 +3326,10 @@ func TestBuildPodGroupSchedulingFunc(t *testing.T) {
 
 			podGroupInfo := buildHierarchicalQueuedPodGroupInfo(rootCPG, allCPGs, allPGs, allPods)
 
-			fakePlugin := &fakePodGroupPlugin{
-				filterStatus: tc.filterStatus,
+			fakePlugin := &stateInspectingFilterPlugin{
+				fakePodGroupPlugin: fakePodGroupPlugin{
+					filterStatus: tc.filterStatus,
+				},
 			}
 			gangPluginFactory := func(ctx context.Context, obj runtime.Object, handle fwk.Handle) (fwk.Plugin, error) {
 				return gangscheduling.New(ctx, obj, handle, feature.Features{
@@ -3326,13 +3376,67 @@ func TestBuildPodGroupSchedulingFunc(t *testing.T) {
 			}
 
 			podGroupAlgorithm := testPodGroupAlgorithm(t, ctx, snapshot, cache, queue)
-			pgSchedulingFunc := podGroupAlgorithm.BuildPodGroupSchedulingFunc(schedFwk, framework.NewCycleState(), podGroupInfo)
+			pgSchedulingFunc := podGroupAlgorithm.BuildPodGroupSchedulingFunc(schedFwk, podGroupInfo)
+
+			for _, badState := range []fwk.PodGroupCycleState{
+				&unsupportedPodGroupCycleState{},
+				(*unsupportedPodGroupCycleState)(nil),
+			} {
+				assignments, status := pgSchedulingFunc(ctx, badState)
+				if status.Code() != fwk.Error {
+					t.Fatalf("pgSchedulingFunc(%T) status code = %v, want %v (status: %v)", badState, status.Code(), fwk.Error, status)
+				}
+				if assignments != nil {
+					t.Fatalf("pgSchedulingFunc(%T) assignments = %v, want nil", badState, assignments)
+				}
+			}
+
 			// Run pgSchedulingFunc multiple times to verify that ProposedAssignments
-			// returns pods in deterministic tree-walk order instead of random map order.
-			for range 20 {
-				assignments, status := pgSchedulingFunc(ctx)
+			// returns pods in deterministic tree-walk order instead of random map order,
+			// and that caller-provided PodGroupCycleState entries are visible across the hierarchy
+			// and preserved after the call.
+			for i := range 20 {
+				fakePlugin.observedValues = make(map[string]string)
+				fakePlugin.observedPGMode = make(map[string]bool)
+
+				var callState fwk.PodGroupCycleState
+				expectInnerVal := false
+				switch i {
+				case 0:
+					callState = nil
+				case 1:
+					var typedNil *framework.CycleState
+					callState = typedNil
+				case 2:
+					cs := framework.NewCycleState()
+					cs.Write(testInnerStateKey, &testInnerStateData{val: "forwarded"})
+					callState = cs
+					expectInnerVal = true
+				default:
+					cs := schedFwk.NewPodGroupCycleState()
+					cs.Write(testInnerStateKey, &testInnerStateData{val: "forwarded"})
+					callState = cs
+					expectInnerVal = true
+				}
+
+				assignments, status := pgSchedulingFunc(ctx, callState)
 				if status.Code() != tc.wantStatusCode {
 					t.Fatalf("pgSchedulingFunc status code = %v, want %v (status: %v)", status.Code(), tc.wantStatusCode, status)
+				}
+				for podName, isPG := range fakePlugin.observedPGMode {
+					if !isPG {
+						t.Fatalf("pod %s observed IsPodGroupSchedulingCycle() = false on iteration %d", podName, i)
+					}
+				}
+				if expectInnerVal {
+					if _, err := callState.Read(testInnerStateKey); err != nil {
+						t.Fatalf("expected caller key to remain in inner PodGroupCycleState after pgSchedulingFunc, got err: %v", err)
+					}
+					for _, podName := range tc.wantAssignedPods {
+						if got := fakePlugin.observedValues[podName]; got != "forwarded" {
+							t.Fatalf("pod %s observed inner state value %q, want %q", podName, got, "forwarded")
+						}
+					}
 				}
 				if tc.wantAssignedPods == nil {
 					if assignments != nil {
@@ -4663,14 +4767,14 @@ func (p *fakeAssumeAndReserveRecorderPlugin) Unreserve(_ context.Context, _ fwk.
 }
 
 func TestRunRootSchedulingAlgorithm_AssumeSubtrees(t *testing.T) {
-	featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-		features.GenericWorkload:                 true,
-		features.TopologyAwareWorkloadScheduling: true,
-		features.CompositePodGroup:               true,
-	})
+	node1 := st.MakeNode().Name("node1").Obj()
+	node2 := st.MakeNode().Name("node2").Obj()
 
 	rootPodGroup := st.MakePodGroup().Name("pg").Namespace("default").MinCount(1).Obj()
 	podGroupPod := st.MakePod().Name("pod").Namespace("default").UID("pod").PodGroupName("pg").Obj()
+	pgPod1 := st.MakePod().Name("pg-pod1").Namespace("default").UID("pg-pod1").PodGroupName("pg").Obj()
+	pgPod2 := st.MakePod().Name("pg-pod2").Namespace("default").UID("pg-pod2").PodGroupName("pg").Obj()
+	pgPod3 := st.MakePod().Name("pg-pod3").Namespace("default").UID("pg-pod3").PodGroupName("pg").Obj()
 
 	rootCompositePodGroup := st.MakeCompositePodGroup().Name("cpg").Namespace("default").Obj()
 	childBasicPodGroup1 := st.MakePodGroup().Name("pg1").Namespace("default").ParentCompositePodGroup("cpg").BasicPolicy().Obj()
@@ -4696,6 +4800,8 @@ func TestRunRootSchedulingAlgorithm_AssumeSubtrees(t *testing.T) {
 
 	tests := []struct {
 		name                      string
+		enableTAS                 bool
+		nodes                     []*v1.Node
 		root                      *fwk.GenericPodGroup
 		cpgs                      []*schedulingv1beta1.CompositePodGroup
 		pgs                       []*schedulingv1beta1.PodGroup
@@ -4709,21 +4815,68 @@ func TestRunRootSchedulingAlgorithm_AssumeSubtrees(t *testing.T) {
 		wantChildStatus           map[fwk.EntityKey]fwk.Code
 	}{
 		{
-			name: "Root pod group is not assumed",
-			root: fwk.NewGenericPodGroup(rootPodGroup),
-			pgs:  []*schedulingv1beta1.PodGroup{rootPodGroup},
-			pods: []*v1.Pod{podGroupPod},
+			name:      "Root pod group is not assumed",
+			enableTAS: true,
+			root:      fwk.NewGenericPodGroup(rootPodGroup),
+			pgs:       []*schedulingv1beta1.PodGroup{rootPodGroup},
+			pods:      []*v1.Pod{podGroupPod},
 			wantAssumeEvents: []string{
 				"assume pod@node1",
 				"revert pod@node1",
 			},
 		},
 		{
-			name: "Pod group child with subsequent siblings within hierarchy is assumed, last child and root are not",
-			root: fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
-			cpgs: []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup},
-			pgs:  []*schedulingv1beta1.PodGroup{childPodGroup1, childPodGroup2},
-			pods: []*v1.Pod{pg1Pod1, pg2Pod1},
+			name:  "Multi-pod root pod group with TAS disabled assumes pods and reverts them in LIFO order on success",
+			nodes: []*v1.Node{node1},
+			root:  fwk.NewGenericPodGroup(rootPodGroup),
+			pgs:   []*schedulingv1beta1.PodGroup{rootPodGroup},
+			pods:  []*v1.Pod{pgPod1, pgPod2, pgPod3},
+			wantAssumeEvents: []string{
+				"assume pg-pod1@node1",
+				"assume pg-pod2@node1",
+				"assume pg-pod3@node1",
+				"revert pg-pod3@node1",
+				"revert pg-pod2@node1",
+				"revert pg-pod1@node1",
+			},
+		},
+		{
+			name:                      "Multi-pod root pod group with TAS disabled becomes unschedulable due to a PlacementFeasible plugin rejection and reverts assumed pods in LIFO order",
+			nodes:                     []*v1.Node{node1},
+			root:                      fwk.NewGenericPodGroup(rootPodGroup),
+			pgs:                       []*schedulingv1beta1.PodGroup{rootPodGroup},
+			pods:                      []*v1.Pod{pgPod1, pgPod2, pgPod3},
+			placementFeasibleStatuses: [][]fwk.Code{{fwk.Success, fwk.Success, fwk.Unschedulable}},
+			wantStatus:                fwk.Unschedulable,
+			wantAssumeEvents: []string{
+				"assume pg-pod1@node1",
+				"assume pg-pod2@node1",
+				"revert pg-pod2@node1",
+				"revert pg-pod1@node1",
+			},
+		},
+		{
+			name:                      "Multi-pod root pod group with TAS disabled fails with an error returned by a PlacementFeasible plugin and reverts assumed pods in LIFO order",
+			nodes:                     []*v1.Node{node1},
+			root:                      fwk.NewGenericPodGroup(rootPodGroup),
+			pgs:                       []*schedulingv1beta1.PodGroup{rootPodGroup},
+			pods:                      []*v1.Pod{pgPod1, pgPod2, pgPod3},
+			placementFeasibleStatuses: [][]fwk.Code{{fwk.Success, fwk.Success, fwk.Error}},
+			wantStatus:                fwk.Error,
+			wantAssumeEvents: []string{
+				"assume pg-pod1@node1",
+				"assume pg-pod2@node1",
+				"revert pg-pod2@node1",
+				"revert pg-pod1@node1",
+			},
+		},
+		{
+			name:      "Pod group child with subsequent siblings within hierarchy is assumed, last child and root are not",
+			enableTAS: true,
+			root:      fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
+			cpgs:      []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup},
+			pgs:       []*schedulingv1beta1.PodGroup{childPodGroup1, childPodGroup2},
+			pods:      []*v1.Pod{pg1Pod1, pg2Pod1},
 			wantAssumeEvents: []string{
 				"assume pg1-pod1@node1",
 				"revert pg1-pod1@node1",
@@ -4734,11 +4887,12 @@ func TestRunRootSchedulingAlgorithm_AssumeSubtrees(t *testing.T) {
 			},
 		},
 		{
-			name: "Multi-pod child pod group followed by a sibling assumes and reverts pods in LIFO order",
-			root: fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
-			cpgs: []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup},
-			pgs:  []*schedulingv1beta1.PodGroup{childPodGroup1, childPodGroup2},
-			pods: []*v1.Pod{pg1Pod1, pg1Pod2, pg1Pod3, pg2Pod1},
+			name:      "Multi-pod child pod group followed by a sibling assumes and reverts pods in LIFO order",
+			enableTAS: true,
+			root:      fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
+			cpgs:      []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup},
+			pgs:       []*schedulingv1beta1.PodGroup{childPodGroup1, childPodGroup2},
+			pods:      []*v1.Pod{pg1Pod1, pg1Pod2, pg1Pod3, pg2Pod1},
 			wantAssumeEvents: []string{
 				"assume pg1-pod1@node1",
 				"assume pg1-pod2@node1",
@@ -4757,22 +4911,24 @@ func TestRunRootSchedulingAlgorithm_AssumeSubtrees(t *testing.T) {
 			},
 		},
 		{
-			name: "Basic child pod group with a subsequent sibling skips subtree assume when it had no scheduled pods",
-			root: fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
-			cpgs: []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup},
-			pgs:  []*schedulingv1beta1.PodGroup{childBasicPodGroup1, childPodGroup2},
-			pods: []*v1.Pod{pg2Pod1},
+			name:      "Basic child pod group with a subsequent sibling skips subtree assume when it had no scheduled pods",
+			enableTAS: true,
+			root:      fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
+			cpgs:      []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup},
+			pgs:       []*schedulingv1beta1.PodGroup{childBasicPodGroup1, childPodGroup2},
+			pods:      []*v1.Pod{pg2Pod1},
 			wantAssumeEvents: []string{
 				"assume pg2-pod1@node1",
 				"revert pg2-pod1@node1",
 			},
 		},
 		{
-			name: "Composite pod group child with subsequent siblings is assumed, last child and root are not",
-			root: fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
-			cpgs: []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup, childCompositePodGroup1, childCompositePodGroup2},
-			pgs:  []*schedulingv1beta1.PodGroup{childPodGroup3, childPodGroup4, childPodGroup5},
-			pods: []*v1.Pod{pg3Pod1, pg4Pod1, pg5Pod1},
+			name:      "Composite pod group child with subsequent siblings is assumed, last child and root are not",
+			enableTAS: true,
+			root:      fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
+			cpgs:      []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup, childCompositePodGroup1, childCompositePodGroup2},
+			pgs:       []*schedulingv1beta1.PodGroup{childPodGroup3, childPodGroup4, childPodGroup5},
+			pods:      []*v1.Pod{pg3Pod1, pg4Pod1, pg5Pod1},
 			wantAssumeEvents: []string{
 				"assume pg3-pod1@node1",
 				"revert pg3-pod1@node1",
@@ -4790,6 +4946,7 @@ func TestRunRootSchedulingAlgorithm_AssumeSubtrees(t *testing.T) {
 		},
 		{
 			name:                      "Child is not assumed when PlacementFeasible rejects the parent",
+			enableTAS:                 true,
 			root:                      fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
 			cpgs:                      []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup},
 			pgs:                       []*schedulingv1beta1.PodGroup{childPodGroup1, childPodGroup2},
@@ -4802,11 +4959,12 @@ func TestRunRootSchedulingAlgorithm_AssumeSubtrees(t *testing.T) {
 			},
 		},
 		{
-			name: "Child is assumed on its best-scored placement, not the last evaluated one",
-			root: fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
-			cpgs: []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup},
-			pgs:  []*schedulingv1beta1.PodGroup{childPodGroup1, childPodGroup2},
-			pods: []*v1.Pod{pg1Pod1, pg2Pod1},
+			name:      "Child is assumed on its best-scored placement, not the last evaluated one",
+			enableTAS: true,
+			root:      fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
+			cpgs:      []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup},
+			pgs:       []*schedulingv1beta1.PodGroup{childPodGroup1, childPodGroup2},
+			pods:      []*v1.Pod{pg1Pod1, pg2Pod1},
 			placements: map[fwk.EntityKey]map[string][]string{
 				rootCompositePodGroupKey: {"all": {"node1", "node2"}},
 				childPodGroup1Key:        {"on-node1": {"node1"}, "on-node2": {"node2"}},
@@ -4827,6 +4985,7 @@ func TestRunRootSchedulingAlgorithm_AssumeSubtrees(t *testing.T) {
 		},
 		{
 			name:          "Assume failure is attributed to the podgroup child",
+			enableTAS:     true,
 			root:          fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
 			cpgs:          []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup},
 			pgs:           []*schedulingv1beta1.PodGroup{childPodGroup1, childPodGroup2},
@@ -4843,6 +5002,7 @@ func TestRunRootSchedulingAlgorithm_AssumeSubtrees(t *testing.T) {
 		},
 		{
 			name:          "Assume failure is attributed to the composite pod group child",
+			enableTAS:     true,
 			root:          fwk.NewGenericCompositePodGroup(rootCompositePodGroup),
 			cpgs:          []*schedulingv1beta1.CompositePodGroup{rootCompositePodGroup, childCompositePodGroup1, childCompositePodGroup2},
 			pgs:           []*schedulingv1beta1.PodGroup{childPodGroup3, childPodGroup4, childPodGroup5},
@@ -4867,14 +5027,30 @@ func TestRunRootSchedulingAlgorithm_AssumeSubtrees(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// CompositePodGroup requires TopologyAwareWorkloadScheduling, so both feature gates follow enableTAS.
+			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+				features.GenericWorkload:                 true,
+				features.TopologyAwareWorkloadScheduling: tt.enableTAS,
+				features.CompositePodGroup:               tt.enableTAS,
+			})
+
 			_, ctx := ktesting.NewTestContext(t)
 			var root *framework.QueuedPodGroupInfo
 			if rootCPG := tt.root.GetCompositePodGroup(); rootCPG != nil {
 				root = buildHierarchicalQueuedPodGroupInfo(rootCPG, tt.cpgs, tt.pgs, tt.pods)
 			} else {
-				root = newQueuedPodGroupInfo(&framework.PodGroupInfo{GenericPodGroup: tt.root}, &framework.QueuedPodInfo{PodInfo: &framework.PodInfo{Pod: tt.pods[0]}})
+				queuedPodInfos := make([]*framework.QueuedPodInfo, 0, len(tt.pods))
+				for _, pod := range tt.pods {
+					queuedPodInfos = append(queuedPodInfos, queuedPodInfoForPod(pod))
+				}
+				root = newQueuedPodGroupInfo(&framework.PodGroupInfo{GenericPodGroup: tt.root}, queuedPodInfos...)
 			}
-			nodes := []*v1.Node{st.MakeNode().Name("node1").Obj(), st.MakeNode().Name("node2").Obj()}
+			// nodes defaults to node1 and node2. Cases with TAS disabled should use only node1, because
+			// without placements pods could land on either node, making the expected events unpredictable.
+			nodes := tt.nodes
+			if nodes == nil {
+				nodes = []*v1.Node{node1, node2}
+			}
 			snapshot := internalcache.NewTestSnapshotWithPodGroups(nil, nodes, tt.pgs, tt.cpgs)
 
 			placements := map[fwk.EntityKey]map[string][]string{}

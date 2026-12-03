@@ -24,8 +24,10 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/admission"
@@ -717,7 +719,7 @@ func TestRejectsUnreferencedSecretVolumes(t *testing.T) {
 		},
 	}
 	attrs = admission.NewAttributesRecord(pod2, nil, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "", admission.Create, &metav1.CreateOptions{}, false, nil)
-	if err := admissiontesting.WithReinvocationTesting(t, admit).Admit(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), "with envVar") {
+	if err := admissiontesting.WithReinvocationTesting(t, admit).Admit(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), `secrets ["foo"]`) {
 		t.Errorf("Unexpected error: %v", err)
 	}
 
@@ -736,7 +738,7 @@ func TestRejectsUnreferencedSecretVolumes(t *testing.T) {
 		},
 	}
 	attrs = admission.NewAttributesRecord(pod2, nil, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "", admission.Create, &metav1.CreateOptions{}, false, nil)
-	if err := admissiontesting.WithReinvocationTesting(t, admit).Admit(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), "with envFrom") {
+	if err := admissiontesting.WithReinvocationTesting(t, admit).Admit(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), `secrets ["foo"]`) {
 		t.Errorf("Unexpected error: %v", err)
 	}
 
@@ -765,7 +767,7 @@ func TestRejectsUnreferencedSecretVolumes(t *testing.T) {
 		t.Errorf("admit only enforces restrictions on secret mounts when operation==create. Unexpected error: %v", err)
 	}
 	attrs = admission.NewAttributesRecord(pod2, nil, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "", admission.Create, &metav1.CreateOptions{}, false, nil)
-	if err := admit.Validate(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), "with envVar") {
+	if err := admit.Validate(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), `secrets ["foo"]`) {
 		t.Errorf("validate only enforces restrictions on secret mounts when operation==create and subresource==''. Unexpected error: %v", err)
 	}
 
@@ -789,7 +791,7 @@ func TestRejectsUnreferencedSecretVolumes(t *testing.T) {
 		t.Errorf("admit only enforces restrictions on secret mounts when operation==create. Unexpected error: %v", err)
 	}
 	attrs = admission.NewAttributesRecord(pod2, nil, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "", admission.Create, &metav1.CreateOptions{}, false, nil)
-	if err := admit.Validate(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), "with envFrom") {
+	if err := admit.Validate(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), `secrets ["foo"]`) {
 		t.Errorf("validate only enforces restrictions on secret mounts when operation==create and subresource==''. Unexpected error: %v", err)
 	}
 
@@ -820,7 +822,7 @@ func TestRejectsUnreferencedSecretVolumes(t *testing.T) {
 		t.Errorf("admit only enforces restrictions on secret mounts when operation==create and subresource==''. Unexpected error: %v", err)
 	}
 	attrs = admission.NewAttributesRecord(pod2, nil, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "ephemeralcontainers", admission.Update, &metav1.UpdateOptions{}, false, nil)
-	if err := admit.Validate(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), "with envVar") {
+	if err := admit.Validate(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), `secrets ["foo"]`) {
 		t.Errorf("validate enforces restrictions on secret mounts when operation==update and subresource==ephemeralcontainers. Unexpected error: %v", err)
 	}
 
@@ -841,7 +843,7 @@ func TestRejectsUnreferencedSecretVolumes(t *testing.T) {
 		},
 	}
 	attrs = admission.NewAttributesRecord(pod2, nil, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "ephemeralcontainers", admission.Update, &metav1.UpdateOptions{}, false, nil)
-	if err := admit.Validate(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), "with envFrom") {
+	if err := admit.Validate(context.TODO(), attrs, nil); err == nil || !strings.Contains(err.Error(), `secrets ["foo"]`) {
 		t.Errorf("validate enforces restrictions on secret mounts when operation==update and subresource==ephemeralcontainers. Unexpected error: %v", err)
 	}
 }
@@ -1018,3 +1020,389 @@ func testGenerateName(n string) string {
 }
 
 var generatedVolumeName = testGenerateName(ServiceAccountVolumeName + "-")
+
+func TestEnforceMountableSecrets(t *testing.T) {
+	ns := "myns"
+
+	secretVolume := func(name string) api.Volume {
+		return api.Volume{Name: name, VolumeSource: api.VolumeSource{Secret: &api.SecretVolumeSource{SecretName: name}}}
+	}
+	projectedSecretVolume := func(name string) api.Volume {
+		return api.Volume{Name: name, VolumeSource: api.VolumeSource{Projected: &api.ProjectedVolumeSource{
+			Sources: []api.VolumeProjection{{Secret: &api.SecretProjection{LocalObjectReference: api.LocalObjectReference{Name: name}}}},
+		}}}
+	}
+	secretEnv := func(name string) []api.EnvVar {
+		return []api.EnvVar{{Name: "env", ValueFrom: &api.EnvVarSource{
+			SecretKeyRef: &api.SecretKeySelector{LocalObjectReference: api.LocalObjectReference{Name: name}},
+		}}}
+	}
+	ephemeralContainer := func(secretName string) api.EphemeralContainer {
+		return api.EphemeralContainer{EphemeralContainerCommon: api.EphemeralContainerCommon{Name: "debug", Env: secretEnv(secretName)}}
+	}
+	podWithVolumes := func(volumes ...api.Volume) *api.Pod {
+		return &api.Pod{Spec: api.PodSpec{ServiceAccountName: DefaultServiceAccountName, Volumes: volumes}}
+	}
+	withEphemeral := func(pod *api.Pod, ec api.EphemeralContainer) *api.Pod {
+		pod = pod.DeepCopy()
+		pod.Spec.EphemeralContainers = append(pod.Spec.EphemeralContainers, ec)
+		return pod
+	}
+
+	tests := []struct {
+		name string
+		pod  *api.Pod
+		// oldPod is set for ephemeralcontainers updates; otherwise the request is a create.
+		oldPod      *api.Pod
+		expectedErr string
+	}{
+		{
+			name: "projected secret allowed",
+			pod:  podWithVolumes(projectedSecretVolume("allowed")),
+		},
+		{
+			name:        "projected secret rejected",
+			pod:         podWithVolumes(projectedSecretVolume("denied")),
+			expectedErr: `secrets ["denied"]`,
+		},
+		{
+			name: "csi nodePublishSecretRef rejected",
+			pod: podWithVolumes(api.Volume{Name: "csi", VolumeSource: api.VolumeSource{CSI: &api.CSIVolumeSource{
+				Driver:               "example.com/driver",
+				NodePublishSecretRef: &api.LocalObjectReference{Name: "denied"},
+			}}}),
+			expectedErr: `secrets ["denied"]`,
+		},
+		{
+			name: "multiple disallowed secrets listed sorted",
+			pod: &api.Pod{Spec: api.PodSpec{
+				ServiceAccountName: DefaultServiceAccountName,
+				Volumes:            []api.Volume{secretVolume("zzz"), projectedSecretVolume("mmm"), secretVolume("allowed")},
+				Containers:         []api.Container{{Name: "c", Env: secretEnv("aaa")}},
+			}},
+			expectedErr: `secrets ["aaa" "mmm" "zzz"] which are not allowed because service account default does not reference them`,
+		},
+		{
+			name: "pull secret allowed by imagePullSecrets only",
+			pod: &api.Pod{Spec: api.PodSpec{
+				ServiceAccountName: DefaultServiceAccountName,
+				ImagePullSecrets:   []api.LocalObjectReference{{Name: "pull"}},
+			}},
+		},
+		{
+			name: "pull secret also mounted as a volume rejected",
+			pod: &api.Pod{Spec: api.PodSpec{
+				ServiceAccountName: DefaultServiceAccountName,
+				ImagePullSecrets:   []api.LocalObjectReference{{Name: "pull"}},
+				Volumes:            []api.Volume{secretVolume("pull")},
+			}},
+			expectedErr: `secrets ["pull"]`,
+		},
+		{
+			name:        "ephemeral container adding a disallowed secret rejected",
+			oldPod:      podWithVolumes(secretVolume("allowed")),
+			pod:         withEphemeral(podWithVolumes(secretVolume("allowed")), ephemeralContainer("denied")),
+			expectedErr: `secrets ["denied"]`,
+		},
+		{
+			name:   "ephemeral container update allowed when old pod already referenced a disallowed secret",
+			oldPod: podWithVolumes(secretVolume("legacy")),
+			pod:    withEphemeral(podWithVolumes(secretVolume("legacy")), ephemeralContainer("legacy")),
+		},
+		{
+			name:        "ephemeral container update only reports newly referenced secrets",
+			oldPod:      podWithVolumes(secretVolume("legacy")),
+			pod:         withEphemeral(podWithVolumes(secretVolume("legacy")), ephemeralContainer("denied")),
+			expectedErr: `pod references secrets ["denied"] which`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			admit := NewServiceAccount()
+			informerFactory := informers.NewSharedInformerFactory(nil, controller.NoResyncPeriodFunc())
+			admit.SetExternalKubeInformerFactory(informerFactory)
+			err := informerFactory.Core().V1().ServiceAccounts().Informer().GetStore().Add(&corev1.ServiceAccount{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        DefaultServiceAccountName,
+					Namespace:   ns,
+					Annotations: map[string]string{EnforceMountableSecretsAnnotation: "true"},
+				},
+				Secrets:          []corev1.ObjectReference{{Name: "allowed"}},
+				ImagePullSecrets: []corev1.LocalObjectReference{{Name: "pull"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var attrs admission.Attributes
+			if tc.oldPod == nil {
+				attrs = admission.NewAttributesRecord(tc.pod, nil, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "", admission.Create, &metav1.CreateOptions{}, false, nil)
+			} else {
+				attrs = admission.NewAttributesRecord(tc.pod, tc.oldPod, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "ephemeralcontainers", admission.Update, &metav1.UpdateOptions{}, false, nil)
+			}
+			err = admit.Validate(context.TODO(), attrs, nil)
+			if tc.expectedErr == "" {
+				if err != nil {
+					t.Errorf("Unexpected error: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.expectedErr) {
+				t.Errorf("Expected error containing %q, got: %v", tc.expectedErr, err)
+			}
+		})
+	}
+}
+
+func TestDynamicContainers(t *testing.T) {
+	ns := "myns"
+	admit := NewServiceAccount()
+	informerFactory := informers.NewSharedInformerFactory(nil, controller.NoResyncPeriodFunc())
+	admit.SetExternalKubeInformerFactory(informerFactory)
+	admit.LimitSecretReferences = true
+	if err := informerFactory.Core().V1().ServiceAccounts().Informer().GetStore().Add(&corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: DefaultServiceAccountName, Namespace: ns},
+		Secrets:    []corev1.ObjectReference{{Name: "allowed"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenMount := api.VolumeMount{Name: generatedVolumeName, ReadOnly: true, MountPath: DefaultAPITokenMountPath}
+	secretEnv := func(secret string) []api.EnvVar {
+		return []api.EnvVar{{Name: "SECRET", ValueFrom: &api.EnvVarSource{SecretKeyRef: &api.SecretKeySelector{LocalObjectReference: api.LocalObjectReference{Name: secret}, Key: "key"}}}}
+	}
+	basePod := func(withTokenVolume bool) *api.Pod {
+		pod := &api.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "myname", Namespace: ns},
+			Spec: api.PodSpec{
+				ServiceAccountName: DefaultServiceAccountName,
+				// Stored containers aren't re-checked, even if they no longer comply.
+				Containers: []api.Container{{Name: "existing", Env: secretEnv("legacy")}},
+			},
+		}
+		if withTokenVolume {
+			pod.Spec.Volumes = []api.Volume{{Name: generatedVolumeName, VolumeSource: api.VolumeSource{Projected: TokenVolumeSource()}}}
+			pod.Spec.Containers[0].VolumeMounts = []api.VolumeMount{tokenMount}
+		}
+		return pod
+	}
+	withAdded := func(pod *api.Pod, c api.Container) *api.Pod {
+		pod = pod.DeepCopy()
+		pod.Spec.Containers = append(pod.Spec.Containers, c)
+		return pod
+	}
+
+	testCases := []struct {
+		name             string
+		oldPod, pod      *api.Pod
+		expectErr        bool
+		expectAddedMount []api.VolumeMount
+	}{{
+		name:             "added container mounts the token volume",
+		oldPod:           basePod(true),
+		pod:              withAdded(basePod(true), api.Container{Name: "added"}),
+		expectAddedMount: []api.VolumeMount{tokenMount},
+	}, {
+		name:   "added container doesn't mount a token without a token volume",
+		oldPod: basePod(false),
+		pod:    withAdded(basePod(false), api.Container{Name: "added"}),
+	}, {
+		name:   "added container keeps its own mount at the token path",
+		oldPod: basePod(true),
+		pod: withAdded(basePod(true), api.Container{Name: "added", VolumeMounts: []api.VolumeMount{
+			{Name: generatedVolumeName, MountPath: DefaultAPITokenMountPath},
+		}}),
+		expectAddedMount: []api.VolumeMount{{Name: generatedVolumeName, MountPath: DefaultAPITokenMountPath}},
+	}, {
+		name:             "added container referencing an allowed secret",
+		oldPod:           basePod(true),
+		pod:              withAdded(basePod(true), api.Container{Name: "added", Env: secretEnv("allowed")}),
+		expectAddedMount: []api.VolumeMount{tokenMount},
+	}, {
+		name:      "added container referencing a disallowed secret",
+		oldPod:    basePod(true),
+		pod:       withAdded(basePod(true), api.Container{Name: "added", Env: secretEnv("disallowed")}),
+		expectErr: true,
+	}, {
+		name:             "added container referencing a secret the pod already references",
+		oldPod:           basePod(true),
+		pod:              withAdded(basePod(true), api.Container{Name: "added", Env: secretEnv("legacy")}),
+		expectAddedMount: []api.VolumeMount{tokenMount},
+	}, {
+		name:      "added container referencing a disallowed secret through envFrom",
+		oldPod:    basePod(true),
+		pod:       withAdded(basePod(true), api.Container{Name: "added", EnvFrom: []api.EnvFromSource{{SecretRef: &api.SecretEnvSource{LocalObjectReference: api.LocalObjectReference{Name: "disallowed"}}}}}),
+		expectErr: true,
+	}}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			attrs := admission.NewAttributesRecord(tc.pod, tc.oldPod, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "dynamic", admission.Update, &metav1.UpdateOptions{}, false, nil)
+			if err := admissiontesting.WithReinvocationTesting(t, admit).Admit(t.Context(), attrs, nil); err != nil {
+				t.Fatalf("Unexpected Admit() error: %v", err)
+			}
+			err := admit.Validate(t.Context(), attrs, nil)
+			if tc.expectErr {
+				if !apierrors.IsForbidden(err) {
+					t.Fatalf("expected Forbidden error, got: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected Validate() error: %v", err)
+			}
+			if diff := cmp.Diff(tc.expectAddedMount, tc.pod.Spec.Containers[1].VolumeMounts, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("unexpected added container volume mounts (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.oldPod.Spec.Containers[0], tc.pod.Spec.Containers[0]); diff != "" {
+				t.Errorf("existing container changed (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.oldPod.Spec.Volumes, tc.pod.Spec.Volumes); diff != "" {
+				t.Errorf("volumes changed (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestDynamicVolumes(t *testing.T) {
+	ns := "myns"
+	admit := NewServiceAccount()
+	informerFactory := informers.NewSharedInformerFactory(nil, controller.NoResyncPeriodFunc())
+	admit.SetExternalKubeInformerFactory(informerFactory)
+	admit.LimitSecretReferences = true
+	if err := informerFactory.Core().V1().ServiceAccounts().Informer().GetStore().Add(&corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: DefaultServiceAccountName, Namespace: ns},
+		Secrets:    []corev1.ObjectReference{{Name: "allowed"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	basePod := func() *api.Pod {
+		return &api.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "myname", Namespace: ns},
+			Spec: api.PodSpec{
+				ServiceAccountName: DefaultServiceAccountName,
+				Containers:         []api.Container{{Name: "existing"}},
+				// Stored secret volumes aren't re-checked, even if they no longer comply.
+				Volumes: []api.Volume{
+					{Name: "existing-secret", VolumeSource: api.VolumeSource{Secret: &api.SecretVolumeSource{SecretName: "old-disallowed"}}},
+				},
+			},
+		}
+	}
+	withAddedVolume := func(vol api.Volume) *api.Pod {
+		pod := basePod()
+		pod.Spec.Volumes = append(pod.Spec.Volumes, vol)
+		return pod
+	}
+
+	testCases := []struct {
+		name      string
+		pod       *api.Pod
+		expectErr bool
+	}{
+		{
+			name: "added secret volume referencing an allowed secret",
+			pod:  withAddedVolume(api.Volume{Name: "added-secret", VolumeSource: api.VolumeSource{Secret: &api.SecretVolumeSource{SecretName: "allowed"}}}),
+		},
+		{
+			name:      "added secret volume referencing a disallowed secret",
+			pod:       withAddedVolume(api.Volume{Name: "added-secret", VolumeSource: api.VolumeSource{Secret: &api.SecretVolumeSource{SecretName: "disallowed"}}}),
+			expectErr: true,
+		},
+		{
+			name: "added projected volume referencing an allowed secret",
+			pod: withAddedVolume(api.Volume{
+				Name: "added-projected",
+				VolumeSource: api.VolumeSource{
+					Projected: &api.ProjectedVolumeSource{
+						Sources: []api.VolumeProjection{
+							{Secret: &api.SecretProjection{LocalObjectReference: api.LocalObjectReference{Name: "allowed"}}},
+						},
+					},
+				},
+			}),
+		},
+		{
+			name: "added projected volume referencing a disallowed secret",
+			pod: withAddedVolume(api.Volume{
+				Name: "added-projected",
+				VolumeSource: api.VolumeSource{
+					Projected: &api.ProjectedVolumeSource{
+						Sources: []api.VolumeProjection{
+							{Secret: &api.SecretProjection{LocalObjectReference: api.LocalObjectReference{Name: "disallowed"}}},
+						},
+					},
+				},
+			}),
+			expectErr: true,
+		},
+		{
+			name: "added non-secret volume keeps existing disallowed secret volume untouched",
+			pod:  withAddedVolume(api.Volume{Name: "added-empty", VolumeSource: api.VolumeSource{EmptyDir: &api.EmptyDirVolumeSource{}}}),
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPod := basePod()
+			attrs := admission.NewAttributesRecord(tc.pod, oldPod, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "dynamic", admission.Update, &metav1.UpdateOptions{}, false, nil)
+			if err := admissiontesting.WithReinvocationTesting(t, admit).Admit(t.Context(), attrs, nil); err != nil {
+				t.Fatalf("Unexpected Admit() error: %v", err)
+			}
+			err := admit.Validate(t.Context(), attrs, nil)
+			if tc.expectErr {
+				if !apierrors.IsForbidden(err) {
+					t.Fatalf("expected Forbidden error, got: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected Validate() error: %v", err)
+			}
+		})
+	}
+
+	t.Run("adding or removing kube-api-access-* volumes via /dynamic is forbidden and never auto-mounted", func(t *testing.T) {
+		oldPod := basePod()
+		newPod := oldPod.DeepCopy()
+		newPod.Spec.Volumes = append(newPod.Spec.Volumes, api.Volume{
+			Name:         ServiceAccountVolumeName + "-custom",
+			VolumeSource: api.VolumeSource{EmptyDir: &api.EmptyDirVolumeSource{}},
+		})
+		newPod.Spec.Containers = append(newPod.Spec.Containers, api.Container{Name: "added"})
+		attrs := admission.NewAttributesRecord(newPod, oldPod, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "dynamic", admission.Update, &metav1.UpdateOptions{}, false, nil)
+		if err := admissiontesting.WithReinvocationTesting(t, admit).Admit(t.Context(), attrs, nil); err != nil {
+			t.Fatalf("Unexpected Admit() error: %v", err)
+		}
+		if len(newPod.Spec.Containers[1].VolumeMounts) != 0 {
+			t.Fatalf("expected dynamically added %s-custom volume not to be auto-mounted, got: %+v", ServiceAccountVolumeName, newPod.Spec.Containers[1].VolumeMounts)
+		}
+		if err := admit.Validate(t.Context(), attrs, nil); !apierrors.IsForbidden(err) {
+			t.Fatalf("expected Validate() to forbid adding %s-custom volume on /dynamic, got: %v", ServiceAccountVolumeName, err)
+		}
+
+		podWithToken := basePod()
+		podWithToken.Spec.Volumes = append(podWithToken.Spec.Volumes, api.Volume{
+			Name:         ServiceAccountVolumeName + "-abcde",
+			VolumeSource: api.VolumeSource{Projected: TokenVolumeSource()},
+		})
+		podRemovedToken := basePod()
+		removeAttrs := admission.NewAttributesRecord(podRemovedToken, podWithToken, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "dynamic", admission.Update, &metav1.UpdateOptions{}, false, nil)
+		if err := admit.Validate(t.Context(), removeAttrs, nil); !apierrors.IsForbidden(err) {
+			t.Fatalf("expected Validate() to forbid removing %s-abcde volume on /dynamic, got: %v", ServiceAccountVolumeName, err)
+		}
+
+		// Two-step protection when AutomountServiceAccountToken=false even if pod was created with a user-defined kube-api-access-* volume.
+		automountFalse := false
+		podNoAutomount := podWithToken.DeepCopy()
+		podNoAutomount.Spec.AutomountServiceAccountToken = &automountFalse
+		podNoAutomountAdded := podNoAutomount.DeepCopy()
+		podNoAutomountAdded.Spec.Containers = append(podNoAutomountAdded.Spec.Containers, api.Container{Name: "added"})
+		noAutomountAttrs := admission.NewAttributesRecord(podNoAutomountAdded, podNoAutomount, api.Kind("Pod").WithVersion("version"), ns, "myname", api.Resource("pods").WithVersion("version"), "dynamic", admission.Update, &metav1.UpdateOptions{}, false, nil)
+		if err := admissiontesting.WithReinvocationTesting(t, admit).Admit(t.Context(), noAutomountAttrs, nil); err != nil {
+			t.Fatalf("Unexpected Admit() error: %v", err)
+		}
+		if len(podNoAutomountAdded.Spec.Containers[1].VolumeMounts) != 0 {
+			t.Fatalf("expected AutomountServiceAccountToken=false to skip auto-mounting on /dynamic, got: %+v", podNoAutomountAdded.Spec.Containers[1].VolumeMounts)
+		}
+	})
+}

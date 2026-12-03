@@ -19,11 +19,19 @@ package cacher_test
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/apiserver/pkg/apis/example"
 	"k8s.io/apiserver/pkg/features"
+	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/apiserver/pkg/storage/cacher"
+	"k8s.io/apiserver/pkg/storage/cacher/consistency"
 	"k8s.io/apiserver/pkg/storage/cacher/testing/setup"
 	storagetesting "k8s.io/apiserver/pkg/storage/testing"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
@@ -32,15 +40,23 @@ import (
 )
 
 func TestWatch(t *testing.T) {
-	for _, watchWithoutPrevKV := range []bool{true, false} {
-		t.Run(fmt.Sprintf("WatchWithoutPrevKV=%v", watchWithoutPrevKV), func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchFromStorageWithoutPrevKV, watchWithoutPrevKV)
-			testWatch(t)
+	for _, tc := range []struct {
+		watchCacheStallResume bool
+		watchWithoutPrevKV    bool
+	}{
+		{watchCacheStallResume: false, watchWithoutPrevKV: true},
+		{watchCacheStallResume: false, watchWithoutPrevKV: false},
+		{watchCacheStallResume: true, watchWithoutPrevKV: true},
+	} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v/WatchWithoutPrevKV=%v", tc.watchCacheStallResume, tc.watchWithoutPrevKV), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, tc.watchCacheStallResume)
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchFromStorageWithoutPrevKV, tc.watchWithoutPrevKV)
+			testWatch(t, tc.watchCacheStallResume)
 		})
 	}
 }
 
-func testWatch(t *testing.T) {
+func testWatch(t *testing.T, watchCacheStallResume bool) {
 	t.Run("Watch", func(t *testing.T) {
 		t.Parallel()
 		ctx, cacher, terminate := setup.Setup(t)
@@ -58,6 +74,15 @@ func testWatch(t *testing.T) {
 		ctx, cacher, terminate := setup.Setup(t)
 		t.Cleanup(terminate)
 		storagetesting.RunTestDeleteTriggerWatch(ctx, t, cacher)
+	})
+	t.Run("WatchMultiKeyTransaction", func(t *testing.T) {
+		if consistency.PanicOnCacheInconsistency {
+			t.Skip("the consistency checker panics on events that share a resourceVersion")
+		}
+		t.Parallel()
+		ctx, delegator, server, terminate := setup.SetupWithEtcdServer(t)
+		t.Cleanup(terminate)
+		storagetesting.RunTestWatchMultiKeyTransaction(ctx, t, delegator, server.V3Client.Client)
 	})
 	t.Run("WatchFromNonZero", func(t *testing.T) {
 		t.Parallel()
@@ -146,7 +171,7 @@ func testWatch(t *testing.T) {
 			fakeClock.Step(cacher.DefaultBookmarkFrequency + time.Second)
 			time.Sleep(50 * time.Millisecond)
 		}
-		storagetesting.RunTestWatchResync(ctx, t, store, true, cacher.CompactWatch(delegator, server.V3Client.Client), resync, triggerBookmarks)
+		storagetesting.RunTestWatchResync(ctx, t, store, true, watchCacheStallResume, cacher.CompactWatch(delegator, server.V3Client.Client), resync, triggerBookmarks)
 	})
 	// These tests override WatchList and must finish before the parallel subtests start.
 	t.Run("WatchSemantics", func(t *testing.T) {
@@ -164,4 +189,65 @@ func testWatch(t *testing.T) {
 		t.Cleanup(terminate)
 		storagetesting.RunWatchListMatchSingle(context.TODO(), t, store)
 	})
+}
+
+func TestWatchResyncSingleTick(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, true)
+	fakeClock := testingclock.NewFakeClock(time.Now())
+	ctx, delegator, _, terminate := setup.SetupWithEtcdServer(t, setup.WithClock(fakeClock), setup.WithMaxResyncEvents(5))
+	t.Cleanup(terminate)
+	store := &setup.CreateWrapper{CacheDelegator: delegator}
+
+	rv, err := store.GetCurrentResourceVersion(ctx)
+	require.NoError(t, err)
+
+	var (
+		w, otherWatch      watch.Interface
+		watchErr, otherErr error
+		watchesOpened      sync.WaitGroup
+	)
+	opts := storage.ListOptions{ResourceVersion: strconv.FormatUint(rv, 10), Predicate: storage.Everything, Recursive: true}
+	watchesOpened.Add(2)
+	go func() {
+		defer watchesOpened.Done()
+		w, watchErr = store.Watch(ctx, "/pods/ns", opts)
+	}()
+	go func() {
+		defer watchesOpened.Done()
+		otherWatch, otherErr = store.Watch(ctx, "/pods/other-ns", opts)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	fakeClock.Step(100 * time.Millisecond)
+	watchesOpened.Wait()
+	require.NoError(t, watchErr)
+	require.NoError(t, otherErr)
+	defer w.Stop()
+	defer otherWatch.Stop()
+
+	const stallCount = 35
+	stallEvents := make([]watch.Event, stallCount)
+	for i := range stallCount {
+		pod := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("stall-%02d", i), Namespace: "ns"}}
+		require.NoError(t, store.Create(ctx, fmt.Sprintf("/pods/ns/%s", pod.Name), pod, pod, 0))
+		stallEvents[i] = watch.Event{Type: watch.Added, Object: pod}
+	}
+	for i := range 12 {
+		pod := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("other-%02d", i), Namespace: "other-ns"}}
+		require.NoError(t, store.Create(ctx, fmt.Sprintf("/pods/other-ns/%s", pod.Name), pod, pod, 0))
+		ev := <-otherWatch.ResultChan()
+		require.Equal(t, watch.Added, ev.Type)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		storagetesting.ExpectWatchEventsExact(stallEvents).Check(t, w)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	fakeClock.Step(100 * time.Millisecond)
+	<-done
+
+	livePod := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "live", Namespace: "ns"}}
+	require.NoError(t, store.Create(ctx, "/pods/ns/live", livePod, livePod, 0))
+	storagetesting.ExpectWatchEventsExact([]watch.Event{{Type: watch.Added, Object: livePod}}).Check(t, w)
 }

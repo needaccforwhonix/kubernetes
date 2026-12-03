@@ -40,6 +40,21 @@ spec:
   revisionHistoryLimit: 6
   rollbackTo:
     revision: 1
+  scheduling:
+    disruptionMode:
+      all: {}
+      single: {}
+    resourceClaims:
+    - name: nameValue
+      resourceClaimName: resourceClaimNameValue
+      resourceClaimTemplateName: resourceClaimTemplateNameValue
+    schedulingConstraints:
+      topology:
+      - key: keyValue
+    schedulingPolicy:
+      basic: {}
+      gang:
+        minCount: 1
   selector:
     matchExpressions:
     - key: keyValue
@@ -255,6 +270,7 @@ spec:
           secretRef:
             name: nameValue
             optional: true
+        hostCgroupNamespace: true
         image: imageValue
         imagePullPolicy: imagePullPolicyValue
         lifecycle:
@@ -382,6 +398,8 @@ spec:
             - addValue
             drop:
             - dropValue
+          cgroupOptions:
+            mountMode: mountModeValue
           privileged: true
           procMount: procMountValue
           readOnlyRootFilesystem: true
@@ -498,6 +516,7 @@ spec:
           secretRef:
             name: nameValue
             optional: true
+        hostCgroupNamespace: true
         image: imageValue
         imagePullPolicy: imagePullPolicyValue
         lifecycle:
@@ -625,6 +644,8 @@ spec:
             - addValue
             drop:
             - dropValue
+          cgroupOptions:
+            mountMode: mountModeValue
           privileged: true
           procMount: procMountValue
           readOnlyRootFilesystem: true
@@ -747,6 +768,7 @@ spec:
           secretRef:
             name: nameValue
             optional: true
+        hostCgroupNamespace: true
         image: imageValue
         imagePullPolicy: imagePullPolicyValue
         lifecycle:
@@ -874,6 +896,8 @@ spec:
             - addValue
             drop:
             - dropValue
+          cgroupOptions:
+            mountMode: mountModeValue
           privileged: true
           procMount: procMountValue
           readOnlyRootFilesystem: true
@@ -950,6 +974,7 @@ spec:
         name: nameValue
       overhead:
         overheadKey: "0"
+      podNetwork: podNetworkValue
       preemptionPolicy: preemptionPolicyValue
       priority: 25
       priorityClassName: priorityClassNameValue

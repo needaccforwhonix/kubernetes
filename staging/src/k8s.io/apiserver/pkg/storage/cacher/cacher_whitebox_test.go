@@ -76,9 +76,9 @@ func newTestCacherWithoutSyncing(s storage.Interface, c clock.WithTicker) (*Cach
 	return newTestCacherWithoutSyncingAndIndexers(s, c, nil)
 }
 
-func newTestCacherWithoutSyncingAndIndexers(s storage.Interface, c clock.WithTicker, indexers *cache.Indexers) (*Cacher, storage.Versioner, error) {
+func newTestCacherConfig(s storage.Interface) Config {
 	prefix := "/pods/"
-	config := Config{
+	return Config{
 		Storage:             s,
 		Versioner:           storage.APIObjectVersioner{},
 		GroupResource:       schema.GroupResource{Resource: "pods"},
@@ -97,12 +97,17 @@ func newTestCacherWithoutSyncingAndIndexers(s storage.Interface, c clock.WithTic
 			fieldsSet["spec.nodeName"] = pod.Spec.NodeName
 			return labelsSet, fieldsSet, nil
 		},
-		Indexers:    indexers,
 		NewFunc:     func() runtime.Object { return &example.Pod{} },
 		NewListFunc: func() runtime.Object { return &example.PodList{} },
 		Codec:       cachertesting.Codecs.LegacyCodec(examplev1.SchemeGroupVersion),
-		Clock:       c,
+		Clock:       clock.RealClock{},
 	}
+}
+
+func newTestCacherWithoutSyncingAndIndexers(s storage.Interface, c clock.WithTicker, indexers *cache.Indexers) (*Cacher, storage.Versioner, error) {
+	config := newTestCacherConfig(s)
+	config.Indexers = indexers
+	config.Clock = c
 	cacher, err := NewCacherFromConfig(config)
 
 	return cacher, storage.APIObjectVersioner{}, err
@@ -137,6 +142,31 @@ func podIndexers() *cache.Indexers {
 			pod := obj.(*example.Pod)
 			return []string{pod.ObjectMeta.Namespace}, nil
 		},
+	}
+}
+
+func TestNewCacherFromConfigRejectsInvalidWatchCacheMaxEvents(t *testing.T) {
+	for _, maxEvents := range []int{-1, MinWatchCacheMaxEvents - 1} {
+		t.Run(fmt.Sprintf("maxEvents=%d", maxEvents), func(t *testing.T) {
+			config := Config{
+				Versioner:           storage.APIObjectVersioner{},
+				GroupResource:       schema.GroupResource{Resource: "pods"},
+				EventsHistoryWindow: DefaultEventFreshDuration,
+				WatchCacheMaxEvents: maxEvents,
+				ResourcePrefix:      "/pods/",
+				NewFunc:             func() runtime.Object { return &example.Pod{} },
+				NewListFunc:         func() runtime.Object { return &example.PodList{} },
+				Codec:               cachertesting.Codecs.LegacyCodec(examplev1.SchemeGroupVersion),
+			}
+
+			_, err := NewCacherFromConfig(config)
+			if err == nil {
+				t.Fatalf("expected an error for WatchCacheMaxEvents=%d, got nil", maxEvents)
+			}
+			if !strings.Contains(err.Error(), "WatchCacheMaxEvents") {
+				t.Errorf("expected error about WatchCacheMaxEvents, got: %v", err)
+			}
+		})
 	}
 }
 
@@ -855,10 +885,11 @@ func TestGetListNonRecursiveCacheWithConsistentListFromCache(t *testing.T) {
 
 func TestGetCacheBypass(t *testing.T) {
 	scenarios := []struct {
-		name                   string
-		consistentGetFromCache bool
-		watchProgressSupported bool
-		expectConsistentBypass bool
+		name                          string
+		consistentGetFromCache        bool
+		watchProgressSupported        bool
+		disableConsistentGetFromCache bool
+		expectConsistentBypass        bool
 	}{
 		{
 			name:                   "ConsistentGetFromCache=true,RequestWatchProgress=true",
@@ -878,6 +909,13 @@ func TestGetCacheBypass(t *testing.T) {
 			watchProgressSupported: true,
 			expectConsistentBypass: true,
 		},
+		{
+			name:                          "ConsistentGetFromCache=true,RequestWatchProgress=true,DisableConsistentGetFromCache=true",
+			consistentGetFromCache:        true,
+			watchProgressSupported:        true,
+			disableConsistentGetFromCache: true,
+			expectConsistentBypass:        true,
+		},
 	}
 	for _, scenario := range scenarios {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -892,12 +930,24 @@ func TestGetCacheBypass(t *testing.T) {
 				})
 			}
 
-			backingStorage := &cachertesting.MockStorage{}
-			cacher, _, err := newTestCacher(backingStorage)
+			backingStorage := &cachertesting.MockStorage{
+				DeleteFn: func(_ context.Context, _ string, _ runtime.Object, _ *storage.Preconditions, _ storage.ValidateObjectFunc, _ runtime.Object, _ storage.DeleteOptions) error {
+					return errDummy
+				},
+				GuaranteedUpdateFn: func(_ context.Context, _ string, _ runtime.Object, _ bool, _ *storage.Preconditions, _ storage.UpdateFunc, _ runtime.Object) error {
+					return errDummy
+				},
+			}
+			config := newTestCacherConfig(backingStorage)
+			config.DisableConsistentGetFromCache = scenario.disableConsistentGetFromCache
+			cacher, err := NewCacherFromConfig(config)
 			if err != nil {
 				t.Fatalf("Couldn't create cacher: %v", err)
 			}
 			defer cacher.Stop()
+			if err := cacher.Wait(context.Background()); err != nil {
+				t.Fatalf("Couldn't initialize cacher: %v", err)
+			}
 			delegator := NewCacheDelegator(cacher, backingStorage)
 			defer delegator.Stop()
 
@@ -917,6 +967,20 @@ func TestGetCacheBypass(t *testing.T) {
 					newTestGetCacheBypass(t, delegator, result, tc.resourceVersion, tc.expectBypass)
 				})
 			}
+			t.Run("Delete", func(t *testing.T) {
+				err := delegator.Delete(context.TODO(), "/pods/ns/pod-0", result, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+				if errors.Is(err, errDummy) != scenario.expectConsistentBypass {
+					t.Errorf("Unexpected bypass result for Delete, expectBypass=%v, err=%v", scenario.expectConsistentBypass, err)
+				}
+			})
+			t.Run("GuaranteedUpdate", func(t *testing.T) {
+				err := delegator.GuaranteedUpdate(context.TODO(), "/pods/ns/pod-0", result, false, nil, storage.SimpleUpdate(func(in runtime.Object) (runtime.Object, error) {
+					return in, nil
+				}), nil)
+				if errors.Is(err, errDummy) != scenario.expectConsistentBypass {
+					t.Errorf("Unexpected bypass result for GuaranteedUpdate, expectBypass=%v, err=%v", scenario.expectConsistentBypass, err)
+				}
+			})
 		})
 	}
 }
@@ -1018,7 +1082,15 @@ func TestWatchCacheBypass(t *testing.T) {
 }
 
 func TestEmptyWatchEventCache(t *testing.T) {
-	t.Parallel()
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testEmptyWatchEventCache(t)
+		})
+	}
+}
+
+func testEmptyWatchEventCache(t *testing.T) {
 	server, etcdStorage := cachertesting.NewEtcdTestStorage(t, etcd3testing.PathPrefix())
 	defer server.Terminate(t)
 
@@ -1302,7 +1374,30 @@ func TestCacherDontAcceptRequestsStopped(t *testing.T) {
 	}
 }
 
+func TestCacherStopImmediately(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			backingStorage := &cachertesting.MockStorage{}
+			for range 100 {
+				cacher, _, err := newTestCacherWithoutSyncing(backingStorage, clock.RealClock{})
+				require.NoError(t, err)
+				cacher.Stop()
+			}
+		})
+	}
+}
+
 func TestCacherDontMissEventsOnReinitialization(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testCacherDontMissEventsOnReinitialization(t)
+		})
+	}
+}
+
+func testCacherDontMissEventsOnReinitialization(t *testing.T) {
 	makePod := func(i int) *example.Pod {
 		return &example.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -1581,6 +1676,15 @@ func TestCacherSendBookmarkEvents(t *testing.T) {
 }
 
 func TestInitialEventsEndBookmark(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testInitialEventsEndBookmark(t)
+		})
+	}
+}
+
+func testInitialEventsEndBookmark(t *testing.T) {
 	for _, listFromCacheSnapshot := range []bool{true, false} {
 		t.Run(fmt.Sprintf("ListFromCacheSnapshot=%v", listFromCacheSnapshot), func(t *testing.T) {
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchList, true)
@@ -1680,7 +1784,15 @@ func TestInitialEventsEndBookmark(t *testing.T) {
 }
 
 func TestCacherSendsMultipleWatchBookmarks(t *testing.T) {
-	t.Parallel()
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testCacherSendsMultipleWatchBookmarks(t)
+		})
+	}
+}
+
+func testCacherSendsMultipleWatchBookmarks(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -1751,6 +1863,15 @@ func TestCacherSendsMultipleWatchBookmarks(t *testing.T) {
 }
 
 func TestDispatchingBookmarkEventsWithConcurrentStop(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testDispatchingBookmarkEventsWithConcurrentStop(t)
+		})
+	}
+}
+
+func testDispatchingBookmarkEventsWithConcurrentStop(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -1771,16 +1892,21 @@ func TestDispatchingBookmarkEventsWithConcurrentStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to add a pod: %v", err)
 	}
+	readyGeneration, _, err := cacher.ready.checkAndReadGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for i := 0; i < 1000; i++ {
 		pred := storage.Everything
 		pred.AllowWatchBookmarks = true
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		w, err := cacher.Watch(ctx, "/pods/ns", storage.ListOptions{ResourceVersion: "999", Predicate: pred, Recursive: true})
+		w, err := cacher.watch(ctx, "/pods/ns", 999, readyGeneration, storage.ListOptions{ResourceVersion: "999", Predicate: pred, Recursive: true})
 		if err != nil {
 			t.Fatalf("Failed to create watch: %v", err)
 		}
+		go w.process(ctx)
 		bookmark := &watchCacheEvent{
 			Type:            watch.Bookmark,
 			ResourceVersion: uint64(i),
@@ -1821,7 +1947,15 @@ func TestDispatchingBookmarkEventsWithConcurrentStop(t *testing.T) {
 }
 
 func TestBookmarksOnResourceVersionUpdates(t *testing.T) {
-	t.Parallel()
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testBookmarksOnResourceVersionUpdates(t)
+		})
+	}
+}
+
+func testBookmarksOnResourceVersionUpdates(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -1974,7 +2108,15 @@ func TestStartingResourceVersion(t *testing.T) {
 }
 
 func TestDispatchEventWillNotBeBlockedByTimedOutWatcher(t *testing.T) {
-	t.Parallel()
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testDispatchEventWillNotBeBlockedByTimedOutWatcher(t)
+		})
+	}
+}
+
+func testDispatchEventWillNotBeBlockedByTimedOutWatcher(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -2117,6 +2259,15 @@ func verifyEvents(t *testing.T, w watch.Interface, events []watch.Event, strictO
 }
 
 func TestCachingDeleteEvents(t *testing.T) {
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			testCachingDeleteEvents(t)
+		})
+	}
+}
+
+func testCachingDeleteEvents(t *testing.T) {
 	backingStorage := &cachertesting.MockStorage{}
 	cacher, _, err := newTestCacher(backingStorage)
 	if err != nil {
@@ -2286,8 +2437,13 @@ func testCachingObjects(t *testing.T, watchersCount int) {
 }
 
 func TestCachingObjects(t *testing.T) {
-	t.Run("single watcher", func(t *testing.T) { testCachingObjects(t, 1) })
-	t.Run("many watcher", func(t *testing.T) { testCachingObjects(t, 3) })
+	for _, watchCacheStallResume := range []bool{true, false} {
+		t.Run(fmt.Sprintf("WatchCacheStallResume=%v", watchCacheStallResume), func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, watchCacheStallResume)
+			t.Run("single watcher", func(t *testing.T) { testCachingObjects(t, 1) })
+			t.Run("many watcher", func(t *testing.T) { testCachingObjects(t, 3) })
+		})
+	}
 }
 
 func TestCacheIntervalInvalidationStopsWatch(t *testing.T) {
@@ -2798,13 +2954,13 @@ func TestStartDispatchingSelectsWatchers(t *testing.T) {
 				{namespace: "other-ns", name: "pod"}, {namespace: "ns", name: "other-pod"}, {namespace: "other-ns"}, {name: "other-pod"},
 			} {
 				for range 2 {
-					cacher.watchers.addWatcher(&cacheWatcher{identifier: scope.namespace + "/" + scope.name, selector: watchSelector{scope: scope}}, number)
+					cacher.watchers.addWatcher(&cacheWatcher{id: number, identifier: scope.namespace + "/" + scope.name, selector: watchSelector{scope: scope}})
 					number++
 				}
 			}
 			for _, value := range []string{"node-a", "node-b", "node-c"} {
 				for range 2 {
-					cacher.watchers.addWatcher(&cacheWatcher{identifier: value, selector: watchSelector{indexValue: &value}}, number)
+					cacher.watchers.addWatcher(&cacheWatcher{id: number, identifier: value, selector: watchSelector{indexValue: &value}})
 					number++
 				}
 			}
@@ -2817,6 +2973,14 @@ func TestStartDispatchingSelectsWatchers(t *testing.T) {
 				selected = append(selected, w.identifier)
 			}
 			require.ElementsMatch(t, slices.Concat(scenario.expected, scenario.expected), selected)
+
+			triggerValues, triggerSupported := cacher.triggerValuesThreadUnsafe(scenario.event)
+			count := 0
+			for range cacher.watchers.allMatchingWatchers(scenario.event.ObjFields["metadata.namespace"], scenario.event.ObjFields["metadata.name"], triggerValues, triggerSupported) {
+				count++
+				break
+			}
+			require.Equal(t, 1, count)
 		})
 	}
 }
@@ -2920,13 +3084,14 @@ func TestForgetWatcher(t *testing.T) {
 		"1",
 		watchSelector{},
 		0,
+		nil,
 	)
-	forgetWatcherFn = forgetWatcher(cacher, w, 0)
+	forgetWatcherFn = forgetWatcher(cacher, w)
 	addWatcher := func(w *cacheWatcher) {
 		cacher.Lock()
 		defer cacher.Unlock()
 
-		cacher.watchers.addWatcher(w, 0)
+		cacher.watchers.addWatcher(w)
 	}
 
 	addWatcher(w)
@@ -2968,6 +3133,8 @@ func (b *stopDuringDispatchBudget) returnUnused(_ time.Duration) {
 // Stop, a draining close would leave the watcher goroutine waiting forever to
 // send to a client that is gone.
 func TestWatchListStopDuringDispatch(t *testing.T) {
+	// Exercises dispatchTimeoutBudget, which is unused when WatchCacheStallResume is enabled.
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, false)
 	cachertesting.ForceRequestWatchProgressSupport(t)
 	// Only this goroutine counts. Etcd clients of earlier tests can start
 	// goroutines at any time, so goleak may report those as well.

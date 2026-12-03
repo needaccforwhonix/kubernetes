@@ -26,18 +26,21 @@ import (
 // the internal k8s features pkg.
 type Features struct {
 	EnableDRAExtendedResource                          bool
+	EnableDRAExtendedResourceCapacity                  bool
 	EnableDRAPrioritizedList                           bool
 	EnableDRAAdminAccess                               bool
 	EnableDRAConsumableCapacity                        bool
 	EnableDRADeviceCompatibilityGroups                 bool
 	EnableDRAFractionalCapacityRange                   bool
 	EnableDRADerivedAttributes                         bool
+	EnableDRASharedConsumableCapacity                  bool
 	EnableDRADeviceTaints                              bool
 	EnableDRADeviceBindingConditions                   bool
 	EnableDRAListTypeAttributes                        bool
 	EnableDRANodeAllocatableResources                  bool
 	EnableDRAOptionalNodeOperations                    bool
 	EnableDRAPartitionableDevices                      bool
+	EnableDRAPreemption                                bool
 	EnableDRAResourceClaimDeviceStatus                 bool
 	EnableDRASchedulerFilterTimeout                    bool
 	EnableDRAWorkloadResourceClaims                    bool
@@ -47,6 +50,7 @@ type Features struct {
 	EnableMatchLabelKeysInPodTopologySpread            bool
 	EnableAsyncPreemption                              bool
 	EnablePodLevelResources                            bool
+	EnablePodLevelResourcesFixInitContainerLimits      bool
 	EnableStorageCapacityScoring                       bool
 	EnableNodeDeclaredFeatures                         bool
 	EnableGenericWorkload                              bool
@@ -63,12 +67,14 @@ type Features struct {
 func NewSchedulerFeaturesFromGates(featureGate featuregate.FeatureGate) Features {
 	return Features{
 		EnableDRAExtendedResource:                          featureGate.Enabled(features.DRAExtendedResource),
+		EnableDRAExtendedResourceCapacity:                  featureGate.Enabled(features.DRAExtendedResourceCapacity),
 		EnableDRAPrioritizedList:                           featureGate.Enabled(features.DRAPrioritizedList),
 		EnableDRAAdminAccess:                               featureGate.Enabled(features.DRAAdminAccess),
 		EnableDRAConsumableCapacity:                        featureGate.Enabled(features.DRAConsumableCapacity),
 		EnableDRADeviceCompatibilityGroups:                 featureGate.Enabled(features.DRADeviceCompatibilityGroups),
 		EnableDRAFractionalCapacityRange:                   featureGate.Enabled(features.DRAFractionalCapacityRange),
 		EnableDRADerivedAttributes:                         featureGate.Enabled(features.DRADerivedAttributes),
+		EnableDRASharedConsumableCapacity:                  featureGate.Enabled(features.DRASharedConsumableCapacity),
 		EnableDRADeviceTaints:                              featureGate.Enabled(features.DRADeviceTaints),
 		EnableDRAListTypeAttributes:                        featureGate.Enabled(features.DRAListTypeAttributes),
 		EnableDRAOptionalNodeOperations:                    featureGate.Enabled(features.DRAOptionalNodeOperations),
@@ -82,7 +88,9 @@ func NewSchedulerFeaturesFromGates(featureGate featuregate.FeatureGate) Features
 		EnableMatchLabelKeysInPodTopologySpread:            featureGate.Enabled(features.MatchLabelKeysInPodTopologySpread),
 		EnableAsyncPreemption:                              featureGate.Enabled(features.SchedulerAsyncPreemption),
 		EnablePodLevelResources:                            featureGate.Enabled(features.PodLevelResources),
+		EnablePodLevelResourcesFixInitContainerLimits:      featureGate.Enabled(features.PodLevelResourcesFixInitContainerLimits),
 		EnableDRAPartitionableDevices:                      featureGate.Enabled(features.DRAPartitionableDevices),
+		EnableDRAPreemption:                                featureGate.Enabled(features.DRAPreemption),
 		EnableStorageCapacityScoring:                       featureGate.Enabled(features.StorageCapacityScoring),
 		EnableNodeDeclaredFeatures:                         featureGate.Enabled(features.NodeDeclaredFeatures),
 		EnableGenericWorkload:                              featureGate.Enabled(features.GenericWorkload),

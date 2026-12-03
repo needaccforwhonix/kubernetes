@@ -28,11 +28,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/registry/rest"
 	genericapiserver "k8s.io/apiserver/pkg/server"
 	serverstorage "k8s.io/apiserver/pkg/server/storage"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/apiserver/pkg/util/proxy"
 	"k8s.io/client-go/kubernetes"
 	admissionregistrationv1client "k8s.io/client-go/kubernetes/typed/admissionregistration/v1"
@@ -41,6 +43,7 @@ import (
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
 	api "k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/cluster/ports"
+	"k8s.io/kubernetes/pkg/features"
 	kubeletclient "k8s.io/kubernetes/pkg/kubelet/client"
 	"k8s.io/kubernetes/pkg/registry/core/componentstatus"
 	endpointsstore "k8s.io/kubernetes/pkg/registry/core/endpoint/storage"
@@ -72,8 +75,9 @@ type Config struct {
 	Proxy    ProxyConfig
 	Services ServicesConfig
 
-	EndpointSliceGetter proxy.EndpointSliceGetter
-	Authorizer          authorizer.Authorizer
+	EndpointSliceGetter     proxy.EndpointSliceGetter
+	Authorizer              authorizer.Authorizer
+	DisabledPodSubresources sets.Set[string]
 }
 
 type ProxyConfig struct {
@@ -232,18 +236,29 @@ func (p *legacyProvider) NewRESTStorage(apiResourceConfigSource serverstorage.AP
 
 	if resource := "pods"; apiResourceConfigSource.ResourceEnabled(corev1.SchemeGroupVersion.WithResource(resource)) {
 		storage[resource] = podStorage.Pod
-		storage[resource+"/attach"] = podStorage.Attach
-		storage[resource+"/status"] = podStorage.Status
-		storage[resource+"/log"] = podStorage.Log
-		storage[resource+"/exec"] = podStorage.Exec
-		storage[resource+"/portforward"] = podStorage.PortForward
-		storage[resource+"/proxy"] = podStorage.Proxy
-		storage[resource+"/binding"] = podStorage.Binding
-		if podStorage.Eviction != nil {
-			storage[resource+"/eviction"] = podStorage.Eviction
+
+		subresources := map[string]rest.Storage{
+			"attach":              podStorage.Attach,
+			"status":              podStorage.Status,
+			"log":                 podStorage.Log,
+			"exec":                podStorage.Exec,
+			"portforward":         podStorage.PortForward,
+			"proxy":               podStorage.Proxy,
+			"binding":             podStorage.Binding,
+			"ephemeralcontainers": podStorage.EphemeralContainers,
+			"resize":              podStorage.Resize,
 		}
-		storage[resource+"/ephemeralcontainers"] = podStorage.EphemeralContainers
-		storage[resource+"/resize"] = podStorage.Resize
+		if podStorage.Eviction != nil {
+			subresources["eviction"] = podStorage.Eviction
+		}
+		if utilfeature.DefaultFeatureGate.Enabled(features.DynamicContainers) || utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) {
+			subresources["dynamic"] = podStorage.Dynamic
+		}
+		for subresource, subresourceStorage := range subresources {
+			if !p.DisabledPodSubresources.Has(subresource) {
+				storage[resource+"/"+subresource] = subresourceStorage
+			}
+		}
 	}
 	if resource := "bindings"; apiResourceConfigSource.ResourceEnabled(corev1.SchemeGroupVersion.WithResource(resource)) {
 		storage[resource] = podStorage.LegacyBinding

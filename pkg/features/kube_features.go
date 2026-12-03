@@ -113,6 +113,26 @@ const (
 	// Enables using streaming RPCs for CRI list operations.
 	CRIListStreaming featuregate.Feature = "CRIListStreaming"
 
+	// owner: @huww98, @torredil
+	// kep: https://kep.k8s.io/6011
+	//
+	// Enables CSI drivers to report a node's topology and volume attachment limit from
+	// the controller, through ControllerGetNodeInfo, instead of from the node.
+	CSIControllerGetNodeInfo featuregate.Feature = "CSIControllerGetNodeInfo"
+
+	// owner: @cniackz
+	// kep: https://kep.k8s.io/6058
+	//
+	// Lets kubelet reconstruct a CSI global mount that its pod directory no
+	// longer describes, instead of leaving it staged with no in-memory record.
+	// Covers a global mount whose pod directory is gone, left behind when a
+	// node reboots during NodeUnstageVolume (issue #121937), and one whose
+	// pod-local vol_data.json is missing or corrupt (issue #101791). Either
+	// way the volume stays out of node.status.volumesInUse, so the
+	// attach/detach controller may attach it elsewhere and corrupt an RWO
+	// filesystem.
+	CSIGlobalMountReconstruction featuregate.Feature = "CSIGlobalMountReconstruction"
+
 	// owner: @aramase
 	// kep:  http://kep.k8s.io/5538
 	//
@@ -130,6 +150,19 @@ const (
 	//
 	// Adds support for using ML-DSA signed certificate signing request data in the CertificateSigningRequest spec.request field.
 	CertificateSigningRequestMLDSA featuregate.Feature = "CertificateSigningRequestMLDSA"
+
+	// owner: @AkihiroSuda
+	// kep: https://kep.k8s.io/5714
+	//
+	// Enables specifying whether containers use the host cgroup namespace.
+	CgroupNamespacesSupport featuregate.Feature = "CgroupNamespacesSupport"
+
+	// owner: @Divya063 @chrishenzie
+	// kep: https://kep.k8s.io/5474
+	//
+	// Allows containers to set how the cgroup filesystem is mounted, including a
+	// writable mount on cgroup v2.
+	CgroupOptions featuregate.Feature = "CgroupOptions"
 
 	// owner: @HirazawaUi
 	//
@@ -171,6 +204,16 @@ const (
 	// Supports container restart policy and container restart policy rules to override the pod restart policy.
 	// Enable a single container to restart even if the pod has restart policy "Never".
 	ContainerRestartRules featuregate.Feature = "ContainerRestartRules"
+
+	// owner: @troychiu HirazawaUi
+	//
+	// Binds the probe lifecycle to the container lifecycle: probe workers are
+	// started when a container starts and stopped when it is killed or observed
+	// dead, and each worker is bound to a single container instance for its
+	// whole life. Replaces the status-manager polling in the probe worker and
+	// the wall-clock heuristics used to reconstruct probe state after a kubelet
+	// restart.
+	ContainerScopedProbes featuregate.Feature = "ContainerScopedProbes"
 
 	// owner: @sreeram-venkitesh
 	// kep: https://kep.k8s.io/4960
@@ -255,6 +298,13 @@ const (
 	// Enables support for providing extended resource requests backed by DRA.
 	DRAExtendedResource featuregate.Feature = "DRAExtendedResource"
 
+	// owner: @shivamerla
+	// kep: https://kep.k8s.io/6406
+	//
+	// Allows a DeviceClass to declare the capacity that each device allocated
+	// for its extended resource consumes.
+	DRAExtendedResourceCapacity featuregate.Feature = "DRAExtendedResourceCapacity"
+
 	// owner: @sunya-ch
 	// kep: https://kep.k8s.io/5075
 	//
@@ -301,6 +351,14 @@ const (
 	// DRAResourcePoolStatus (the feature that consumes it).
 	DRAPartitionableDevicesType featuregate.Feature = "DRAPartitionableDevicesType"
 
+	// owner: @mortent, @troychiu
+	// kep: http://kep.k8s.io/5690
+	//
+	// Enables the scheduler to preempt lower priority pods that use DRA
+	// devices and to hold the freed capacity for the preemptor while the
+	// claims of the preempted pods are being deallocated.
+	DRAPreemption featuregate.Feature = "DRAPreemption"
+
 	// owner: @mortent
 	// kep: http://kep.k8s.io/4816
 	//
@@ -340,6 +398,13 @@ const (
 	// a certain time (10 seconds by default, configurable in the DynamicResources
 	// scheduler plugin configuration).
 	DRASchedulerFilterTimeout featuregate.Feature = "DRASchedulerFilterTimeout"
+
+	// owner: @SchSeba
+	// kep: http://kep.k8s.io/5941
+	//
+	// DRASharedConsumableCapacity: Enables support for request-driven consumption of shared counters
+	// across related devices during DRA allocation.
+	DRASharedConsumableCapacity featuregate.Feature = "DRASharedConsumableCapacity"
 
 	// owner: @nojnhuh
 	// kep: https://kep.k8s.io/5729
@@ -381,10 +446,16 @@ const (
 	// DisableNodeKubeProxyVersion disable the status.nodeInfo.kubeProxyVersion field of v1.Node
 	DisableNodeKubeProxyVersion featuregate.Feature = "DisableNodeKubeProxyVersion"
 
+	// owner: @tallclair
+	// kep: http://kep.k8s.io/5972
+	//
+	// Enables adding and removing main containers on running pods via the pods/dynamic subresource.
+	DynamicContainers featuregate.Feature = "DynamicContainers"
+
 	// owner: @natasha41575
 	// kep: https://kep.k8s.io/6395
 	//
-	// Allow dynamically adding and removing node-local ephemeral volumes and container volumeMounts on running pods.
+	// Allow dynamically adding and removing node-local ephemeral volumes on running pods.
 	DynamicNodeLocalEphemeralVolumes featuregate.Feature = "DynamicNodeLocalEphemeralVolumes"
 
 	// owner: @nispriha
@@ -516,6 +587,12 @@ const (
 	// Enables adding the ImageVolume's digest to the pod's status.
 	ImageVolumeWithDigest featuregate.Feature = "ImageVolumeWithDigest"
 
+	// owner: @karthik-k-n
+	// kep: http://kep.k8s.io/3953
+	//
+	// Enables In Place Node resource resize along with In-Place Pod Vertical Scaling.
+	InPlaceNodeResourceResize featuregate.Feature = "InPlaceNodeResourceResize"
+
 	// owner: @ndixita
 	// kep: https://kep.k8s.io/5419
 	//
@@ -578,6 +655,12 @@ const (
 	// Enables a userspace TCP proxy in the nftables kube-proxy backend that
 	// serves localhost NodePort services on IPv4 and IPv6.
 	KubeProxyNFTablesLocalhostNodePorts featuregate.Feature = "KubeProxyNFTablesLocalhostNodePorts"
+
+	// owner: @stlaz
+	// kep: https://kep.k8s.io/6283
+	//
+	// Add a signer for Pod/Service serving certificates
+	KubeServingCertificatesSigner featuregate.Feature = "KubeServingCertificatesSigner"
 
 	// owner: @tallclair
 	//
@@ -741,6 +824,13 @@ const (
 	// rather than executing the nft command-line binary.
 	NFTablesNetlink featuregate.Feature = "NFTablesNetlink"
 
+	// owner: @aojea
+	// kep: https://kep.k8s.io/6313
+	//
+	// Enables the podNetwork field in the Pod spec, which allows pods to opt
+	// out of the pod network and run with a loopback-only network namespace.
+	NetworkIsolatedPods featuregate.Feature = "NetworkIsolatedPods"
+
 	// owner: @michaelasp
 	//
 	// Gate for Node Lifecycle Controller to ensure that the Lease object actually is stale before marking a node unhealthy.
@@ -772,6 +862,12 @@ const (
 	// The recommendation is to enable it on a need basis for debugging purposes and disabling otherwise.
 	NodeLogQuery featuregate.Feature = "NodeLogQuery"
 
+	// owner: @QiWang19 @sohankunkerkar
+	// kep: https://kep.k8s.io/2570
+	//
+	// Enables Soft and Hard node memory reservation policies.
+	NodeMemoryReservationPolicy featuregate.Feature = "NodeMemoryReservationPolicy"
+
 	// owner: @sanposhiho, @wojtek-t
 	// kep: https://kep.k8s.io/5278
 	//
@@ -792,6 +888,13 @@ const (
 	//
 	// Enables relisting individual pods on-demand.
 	PLEGOnDemandRelist featuregate.Feature = "PLEGOnDemandRelist"
+
+	// owner: @BhargaviGudi
+	// kep: https://kep.k8s.io/6063
+	//
+	// Enables per-pod PID limits via spec.resources.limits.pids.
+	// Depends on the PodLevelResources feature gate.
+	PerPodPIDLimit featuregate.Feature = "PerPodPIDLimit"
 
 	// owner: @ArvindParekh
 	// kep: https://kep.k8s.io/5541
@@ -847,6 +950,12 @@ const (
 	//
 	// Enables PodLevelResourcesFixDefaulting.
 	PodLevelResourcesFixDefaulting featuregate.Feature = "PodLevelResourcesFixDefaulting"
+
+	// owner: @ndixita
+	// kep: https://kep.k8s.io/2837
+	//
+	// Validates that individual init container resource limits do not exceed pod-level resource limits.
+	PodLevelResourcesFixInitContainerLimits featuregate.Feature = "PodLevelResourcesFixInitContainerLimits"
 
 	// owner: @KevinTMtz
 	// key: https://kep.k8s.io/2837
@@ -912,24 +1021,12 @@ const (
 	// bursting into resources requested at higher QoS levels (memory only for now)
 	QOSReserved featuregate.Feature = "QOSReserved"
 
-	// owner: @AkihiroSuda
-	// kep: https://kep.k8s.io/3857
-	//
-	// Allows recursive read-only mounts.
-	RecursiveReadOnlyMounts featuregate.Feature = "RecursiveReadOnlyMounts"
-
 	// owner: @lauralorenz
 	// kep: https://kep.k8s.io/4603
 	//
 	// Enables support for a lower internal cluster-wide backoff maximum for restarting
 	// containers (aka containers in CrashLoopBackOff)
 	ReduceDefaultCrashLoopBackOffDecay featuregate.Feature = "ReduceDefaultCrashLoopBackOffDecay"
-
-	// owner: @HirazawaUi
-	// kep: https://kep.k8s.io/4369
-	//
-	// Allow almost all printable ASCII characters in environment variables
-	RelaxedEnvironmentVariableValidation featuregate.Feature = "RelaxedEnvironmentVariableValidation"
 
 	// owner: @adrianmoisey
 	// kep: https://kep.k8s.io/5311
@@ -1215,11 +1312,26 @@ const (
 	// Enables support for graceful shutdown windows node.
 	WindowsGracefulNodeShutdown featuregate.Feature = "WindowsGracefulNodeShutdown"
 
+	// owner: @ajaysundark
+	// kep: https://kep.k8s.io/5359
+	//
+	// Enables explicit container-level and pod-level swap limit configuration via resources.limits.swap.
+	WorkloadControlledSwap featuregate.Feature = "WorkloadControlledSwap"
+
+	// owner: @PannagaRao
+	// kep: https://kep.k8s.io/6276
+	// alpha: v1.38
+	//
+	// Enables the Deployment and ReplicaSet controllers to automatically create
+	// one Workload per Deployment and one PodGroup per ReplicaSet when
+	// spec.scheduling is set.
+	WorkloadWithDeployment featuregate.Feature = "WorkloadWithDeployment"
+
 	// owner: @helayoty @mm4tt @wojtek-t
 	// kep: https://kep.k8s.io/5547
 	//
-	// Enables the Job controller to automatically create Workload and PodGroup
-	// objects for Jobs that qualify for gang scheduling.
+	// Enables the Job controller to compile Workload and PodGroup objects from
+	// Job.spec.scheduling.
 	WorkloadWithJob featuregate.Feature = "WorkloadWithJob"
 )
 
@@ -1280,6 +1392,15 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 
 	CRIListStreaming: {
 		{Version: version.MustParse("1.36"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	CSIControllerGetNodeInfo: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	CSIGlobalMountReconstruction: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	CSIServiceAccountTokenSecrets: {
@@ -1294,6 +1415,14 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 	CertificateSigningRequestMLDSA: {
 		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Beta},
 		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta, MinCompatibilityVersion: version.MustParse("1.38")},
+	},
+
+	CgroupNamespacesSupport: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	CgroupOptions: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	ChangeContainerStatusOnKubeletRestart: {
@@ -1331,6 +1460,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 	ContainerRestartRules: {
 		{Version: version.MustParse("1.34"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.35"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	ContainerScopedProbes: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	ContainerStopSignals: {
@@ -1388,6 +1521,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // GA in 1.37; remove in 1.40
 	},
 
+	DRAExtendedResourceCapacity: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
 	DRAFractionalCapacityRange: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Beta},
 		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.Beta, MinCompatibilityVersion: version.MustParse("1.37")},
@@ -1396,14 +1533,18 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 
 	DRAListTypeAttributes: {
 		{Version: version.MustParse("1.36"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
 	},
 
 	DRANodeAllocatableResources: {
 		{Version: version.MustParse("1.36"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Beta},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta, MinCompatibilityVersion: version.MustParse("1.38")},
 	},
 
 	DRAOptionalNodeOperations: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
 	},
 
 	DRAPartitionableDevices: {
@@ -1414,6 +1555,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 
 	DRAPartitionableDevicesType: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	DRAPreemption: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	DRAPrioritizedList: {
@@ -1442,6 +1587,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.34"), Default: true, PreRelease: featuregate.Beta},
 	},
 
+	DRASharedConsumableCapacity: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
 	DRAWorkloadResourceClaims: {
 		{Version: version.MustParse("1.36"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Beta},
@@ -1449,6 +1598,7 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 
 	DefaultPodSysctls: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
 	},
 
 	DeploymentReplicaSetTerminatingReplicas: {
@@ -1469,18 +1619,22 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: featuregate.Deprecated, LockToDefault: true}, // lock to default in 1.36 and remove in v1.39
 	},
 
+	DynamicContainers: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
 	DynamicNodeLocalEphemeralVolumes: {
 		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	EmptyDirVolumeMode: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
 	},
 
 	EnvFiles: {
 		{Version: version.MustParse("1.34"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.35"), Default: true, PreRelease: featuregate.Beta},
-		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.GA, LockToDefault: true},
 	},
 	EventedPLEG: {
 		{Version: version.MustParse("1.26"), Default: false, PreRelease: featuregate.Alpha},
@@ -1503,6 +1657,7 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 
 	GRPCContainerProbeTLS: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
 	},
 
 	GenericWorkload: {
@@ -1528,6 +1683,7 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 
 	H2CContainerProbe: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
 	},
 
 	HPAConfigurableTolerance: {
@@ -1577,9 +1733,14 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.35"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
+	InPlaceNodeResourceResize: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
 	InPlacePodLevelResourcesVerticalScaling: {
 		{Version: version.MustParse("1.35"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: featuregate.Beta},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.41
 	},
 
 	InPlacePodVerticalScalingExclusiveCPUs: {
@@ -1602,6 +1763,7 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 
 	InPlacePodVerticalScalingSchedulerPreemption: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
 	},
 
 	InterPodAffinityHostnameFastPath: {
@@ -1620,6 +1782,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 	KubeProxyNFTablesLocalhostNodePorts: {
 		{Version: version.MustParse("1.37"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
+	},
+
+	KubeServingCertificatesSigner: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	KubeletAllocatedPodsEndpoint: {
@@ -1741,6 +1907,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.Beta},
 	},
 
+	NetworkIsolatedPods: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
 	NodeControllerLeaseCircuitBreaker: {
 		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.Beta},
 	},
@@ -1767,6 +1937,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.39, locked to default in 1.36
 	},
 
+	NodeMemoryReservationPolicy: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
 	NominatedNodeNameForExpectation: {
 		{Version: version.MustParse("1.34"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.35"), Default: true, PreRelease: featuregate.Beta},
@@ -1779,6 +1953,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 	PLEGOnDemandRelist: {
 		{Version: version.MustParse("1.36"), Default: true, PreRelease: featuregate.Beta},
 		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in v1.40
+	},
+
+	PerPodPIDLimit: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
 	PersistentVolumeClaimUnusedSinceTime: {
@@ -1799,7 +1977,8 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 	PodCertificateRequest: {
 		{Version: version.MustParse("1.34"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.35"), Default: false, PreRelease: featuregate.Beta},
-		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.GA}, // LockToDefault in 1.38
+		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.GA},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.41
 	},
 
 	PodDeletionCost: {
@@ -1819,14 +1998,21 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 	PodLevelResources: {
 		{Version: version.MustParse("1.32"), Default: false, PreRelease: featuregate.Alpha},
 		{Version: version.MustParse("1.34"), Default: true, PreRelease: featuregate.Beta},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.41
 	},
 
 	PodLevelResourcesFixDefaulting: {
 		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.Beta},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.41
+	},
+
+	PodLevelResourcesFixInitContainerLimits: {
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
 	},
 
 	PodLevelResourcesFixKubeletQOSClass: {
 		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.Beta},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.41
 	},
 
 	PodLogsQuerySplitStreams: {
@@ -1872,20 +2058,8 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.11"), Default: false, PreRelease: featuregate.Alpha},
 	},
 
-	RecursiveReadOnlyMounts: {
-		{Version: version.MustParse("1.30"), Default: false, PreRelease: featuregate.Alpha},
-		{Version: version.MustParse("1.31"), Default: true, PreRelease: featuregate.Beta},
-		{Version: version.MustParse("1.33"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.36
-	},
-
 	ReduceDefaultCrashLoopBackOffDecay: {
 		{Version: version.MustParse("1.33"), Default: false, PreRelease: featuregate.Alpha},
-	},
-
-	RelaxedEnvironmentVariableValidation: {
-		{Version: version.MustParse("1.30"), Default: false, PreRelease: featuregate.Alpha},
-		{Version: version.MustParse("1.32"), Default: true, PreRelease: featuregate.Beta},
-		{Version: version.MustParse("1.34"), Default: true, PreRelease: featuregate.GA, LockToDefault: true}, // remove in 1.37
 	},
 
 	RelaxedServiceNameValidation: {
@@ -2100,8 +2274,18 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.34"), Default: true, PreRelease: featuregate.Beta},
 	},
 
+	WorkloadControlledSwap: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
+	WorkloadWithDeployment: {
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+	},
+
 	WorkloadWithJob: {
 		{Version: version.MustParse("1.36"), Default: false, PreRelease: featuregate.Alpha},
+		// Default stays false until GenericWorkload is enabled by default.
+		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Beta},
 	},
 
 	apiextensionsfeatures.CRDObservedGenerationTracking: {
@@ -2154,7 +2338,7 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 	},
 
 	genericfeatures.ConsistentGetFromCache: {
-		{Version: version.MustParse("1.38"), Default: false, PreRelease: featuregate.Alpha},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
 	},
 
 	genericfeatures.ConsistentListFromCacheSkipTimeoutFallback: {
@@ -2294,6 +2478,10 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		{Version: version.MustParse("1.37"), Default: true, PreRelease: featuregate.GA, LockToDefault: true},
 	},
 
+	genericfeatures.WatchCacheStallResume: {
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
+	},
+
 	genericfeatures.WatchFromStorageWithoutPrevKV: {
 		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.Beta},
 	},
@@ -2304,6 +2492,7 @@ var defaultVersionedKubernetesFeatureGates = map[featuregate.Feature]featuregate
 		// switch this back to false because the json and proto streaming encoders appear to work better.
 		{Version: version.MustParse("1.33"), Default: false, PreRelease: featuregate.Beta},
 		{Version: version.MustParse("1.34"), Default: true, PreRelease: featuregate.Beta},
+		{Version: version.MustParse("1.38"), Default: true, PreRelease: featuregate.GA, LockToDefault: true},
 	},
 
 	genericfeatures.WatchListCompression: {
@@ -2365,11 +2554,18 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 
 	CRIListStreaming: {},
 
+	CSIControllerGetNodeInfo: {},
+
+	CSIGlobalMountReconstruction:  {},
 	CSIServiceAccountTokenSecrets: {},
 
 	CSIVolumeHealth: {},
 
 	CertificateSigningRequestMLDSA: {},
+
+	CgroupNamespacesSupport: {},
+
+	CgroupOptions: {},
 
 	ChangeContainerStatusOnKubeletRestart: {},
 
@@ -2384,6 +2580,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	ContainerCheckpoint: {},
 
 	ContainerRestartRules: {},
+
+	ContainerScopedProbes: {},
 
 	ContainerStopSignals: {},
 
@@ -2407,6 +2605,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 
 	DRAExtendedResource: {},
 
+	DRAExtendedResourceCapacity: {DRAConsumableCapacity},
+
 	DRAFractionalCapacityRange: {DRAConsumableCapacity},
 
 	DRAListTypeAttributes: {},
@@ -2419,6 +2619,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 
 	DRAPartitionableDevicesType: {DRAPartitionableDevices, DRAResourcePoolStatus},
 
+	DRAPreemption: {},
+
 	DRAPrioritizedList: {},
 
 	DRAResourceClaimDeviceStatus: {},
@@ -2429,6 +2631,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 
 	DRASchedulerFilterTimeout: {},
 
+	DRASharedConsumableCapacity: {DRAPartitionableDevices, DRAConsumableCapacity},
+
 	DRAWorkloadResourceClaims: {GenericWorkload},
 
 	DefaultPodSysctls: {},
@@ -2438,6 +2642,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	DisableCPUQuotaWithExclusiveCPUs: {},
 
 	DisableNodeKubeProxyVersion: {},
+
+	DynamicContainers: {InPlacePodLevelResourcesVerticalScaling, NodeDeclaredFeatures},
 
 	DynamicNodeLocalEphemeralVolumes: {NodeDeclaredFeatures},
 
@@ -2483,6 +2689,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 
 	ImageVolumeWithDigest: {ImageVolume},
 
+	InPlaceNodeResourceResize: {},
+
 	InPlacePodLevelResourcesVerticalScaling: {PodLevelResources, NodeDeclaredFeatures},
 
 	InPlacePodVerticalScalingExclusiveCPUs: {},
@@ -2502,6 +2710,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	KubeProxyIPVS: {},
 
 	KubeProxyNFTablesLocalhostNodePorts: {},
+
+	KubeServingCertificatesSigner: {ClusterTrustBundle, PodCertificateRequest},
 
 	KubeletAllocatedPodsEndpoint: {},
 
@@ -2549,6 +2759,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 
 	NFTablesNetlink: {},
 
+	NetworkIsolatedPods: {NodeDeclaredFeatures},
+
 	NodeControllerLeaseCircuitBreaker: {featuregate.Feature(clientfeatures.AtomicFIFO)},
 
 	NodeDeclaredFeatures: {},
@@ -2559,11 +2771,18 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 
 	NodeLogQuery: {},
 
+	NodeMemoryReservationPolicy: {MemoryQoS},
+
 	NominatedNodeNameForExpectation: {},
 
 	OpportunisticBatching: {},
 
 	PLEGOnDemandRelist: {},
+
+	// PodLevelResourcesFixKubeletQOSClass is required so that a pod-level
+	// pids limit cannot alter the pod's QOS class through the legacy
+	// pod-level QOS derivation path.
+	PerPodPIDLimit: {PodLevelResources},
 
 	PersistentVolumeClaimUnusedSinceTime: {},
 
@@ -2583,6 +2802,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 
 	PodLevelResourcesFixDefaulting: {PodLevelResources},
 
+	PodLevelResourcesFixInitContainerLimits: {PodLevelResources},
+
 	PodLevelResourcesFixKubeletQOSClass: {PodLevelResources},
 
 	PodLogsQuerySplitStreams: {},
@@ -2601,11 +2822,7 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 
 	QOSReserved: {},
 
-	RecursiveReadOnlyMounts: {},
-
 	ReduceDefaultCrashLoopBackOffDecay: {},
-
-	RelaxedEnvironmentVariableValidation: {},
 
 	RelaxedServiceNameValidation: {},
 
@@ -2694,6 +2911,10 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 
 	WindowsGracefulNodeShutdown: {GracefulNodeShutdown},
 
+	WorkloadControlledSwap: {},
+
+	WorkloadWithDeployment: {GenericWorkload},
+
 	WorkloadWithJob: {GenericWorkload},
 
 	apiextensionsfeatures.CRDObservedGenerationTracking: {},
@@ -2774,6 +2995,8 @@ var defaultKubernetesFeatureGateDependencies = map[featuregate.Feature][]feature
 	genericfeatures.UnknownVersionInteroperabilityProxy: {genericfeatures.APIServerIdentity},
 
 	genericfeatures.WatchCacheInitializationPostStartHook: {},
+
+	genericfeatures.WatchCacheStallResume: {},
 
 	genericfeatures.WatchFromStorageWithoutPrevKV: {},
 

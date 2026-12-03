@@ -29,6 +29,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	compresource "k8s.io/component-helpers/resource"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/features"
@@ -36,7 +37,6 @@ import (
 	internalcache "k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework/parallelize"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 	utiltrace "k8s.io/utils/trace"
 )
@@ -69,6 +69,10 @@ type SchedulingAlgorithm struct {
 	// preventing exhaustive scans in large clusters.
 	percentageOfNodesToScore int32
 
+	// firstFit skips scoring and, when no extender filters are configured, stops
+	// filtering at the first feasible node (ignoring percentageOfNodesToScore).
+	firstFit bool
+
 	// cycleProvider reports the current scheduling cycle counter. It is used by
 	// opportunistic batching to key and reuse scoring state and node hints strictly
 	// across consecutive cycles.
@@ -95,6 +99,17 @@ type AlgorithmOption func(*SchedulingAlgorithm)
 func WithAlgorithmPercentageOfNodesToScore(percentage int32) AlgorithmOption {
 	return func(a *SchedulingAlgorithm) {
 		a.percentageOfNodesToScore = percentage
+	}
+}
+
+// WithFirstFit makes every scheduling attempt skip scoring and, when no extender filters are
+// configured, stop at the first feasible node Filter finds (ignoring percentageOfNodesToScore).
+// When extender filters are configured, Filter still collects candidate nodes according to
+// percentageOfNodesToScore before filtering through extenders. FindAllNodesThatFitPod still
+// evaluates every node.
+func WithFirstFit() AlgorithmOption {
+	return func(a *SchedulingAlgorithm) {
+		a.firstFit = true
 	}
 }
 
@@ -167,16 +182,22 @@ func (a *SchedulingAlgorithm) SchedulePod(ctx context.Context, schedFramework fr
 		}
 	}
 
-	// When only one node after predicate, just use it.
-	if len(feasibleNodes) == 1 {
-		node := feasibleNodes[0].NodeInfo.Node().Name
+	// When only one node after predicate, or when firstFit is enabled, skip scoring.
+	if len(feasibleNodes) == 1 || a.firstFit {
+		bestNode := feasibleNodes[0]
+		for _, n := range feasibleNodes[1:] {
+			if n.Rank < bestNode.Rank {
+				bestNode = n
+			}
+		}
+		node := bestNode.NodeInfo.Node().Name
 		if a.opportunisticBatchingEnabled(schedFramework) {
 			schedFramework.StoreScheduleResults(ctx, podInfo.PodSignature, nodeHint, node, nil, a.cycleProvider())
 		}
 		return ScheduleResult{
 			SuggestedHost:  node,
-			EvaluatedNodes: 1 + diagnosis.NodeToStatus.Len(),
-			FeasibleNodes:  1,
+			EvaluatedNodes: len(feasibleNodes) + diagnosis.NodeToStatus.Len(),
+			FeasibleNodes:  len(feasibleNodes),
 		}, nil
 	}
 
@@ -348,10 +369,14 @@ func (a *SchedulingAlgorithm) findNodesThatFitPod(ctx context.Context, schedFram
 	// "NominatedNodeName" can potentially be set in a previous scheduling cycle as a result of preemption.
 	// This node is likely the only candidate that will fit the pod, and hence we try it first before iterating over all nodes.
 	// We take the same tack for hinted nodes from the batch module.
-	if len(pod.Status.NominatedNodeName) > 0 || len(nodeHint) > 0 {
-		feasibleNodes, err := a.evaluateNominatedNode(ctx, pod, schedFramework, state, nodeHint, diagnosis)
+	// With DRAPreemption enabled, NominatedNodeName reads the nomination from PodNominator so
+	// lagging pod objects do not ignore or drop held DRA devices; when disabled, it returns
+	// pod.Status.NominatedNodeName.
+	nominatedNodeName := schedFramework.NominatedNodeName(pod)
+	if len(nominatedNodeName) > 0 || len(nodeHint) > 0 {
+		feasibleNodes, err := a.evaluateNominatedNode(ctx, pod, schedFramework, state, nominatedNodeName, nodeHint, diagnosis)
 		if err != nil {
-			utilruntime.HandleErrorWithContext(ctx, err, "Evaluation failed on nominated node", "pod", klog.KObj(pod), "node", pod.Status.NominatedNodeName)
+			utilruntime.HandleErrorWithContext(ctx, err, "Evaluation failed on nominated node", "pod", klog.KObj(pod), "node", nominatedNodeName)
 		}
 		// Nominated node passes all the filters, scheduler is good to assign this node to the pod.
 		if len(feasibleNodes) != 0 {
@@ -385,10 +410,12 @@ func (a *SchedulingAlgorithm) findNodesThatFitPod(ctx context.Context, schedFram
 	return feasibleNodes, diagnosis, nodeHint, nil
 }
 
-func (a *SchedulingAlgorithm) evaluateNominatedNode(ctx context.Context, pod *v1.Pod, schedFramework framework.Framework, state fwk.CycleState, nodeHint string, diagnosis *framework.Diagnosis) ([]framework.NodeWithRank, error) {
+// evaluateNominatedNode checks whether the pod fits its nominated node, or the
+// hinted node if nominatedNodeName is empty.
+func (a *SchedulingAlgorithm) evaluateNominatedNode(ctx context.Context, pod *v1.Pod, schedFramework framework.Framework, state fwk.CycleState, nominatedNodeName, nodeHint string, diagnosis *framework.Diagnosis) ([]framework.NodeWithRank, error) {
 	// In the future we could potentially use the hint if the nominated node failed.
 	// https://github.com/kubernetes/kubernetes/issues/135163
-	nnn := pod.Status.NominatedNodeName
+	nnn := nominatedNodeName
 	if len(nnn) == 0 {
 		nnn = nodeHint
 	}
@@ -401,7 +428,7 @@ func (a *SchedulingAlgorithm) evaluateNominatedNode(ctx context.Context, pod *v1
 		// It's not an error if NNN is in the cluster but not in the placement.
 		// This can happen during the pod group placement scheduling cycle, where we simulate multiple potential placements.
 		logger := klog.FromContext(ctx)
-		logger.V(4).Info("Pod's nominated node is present in the cluster but not available in the current placement", "pod", klog.KObj(pod), "node", pod.Status.NominatedNodeName)
+		logger.V(4).Info("Pod's nominated node is present in the cluster but not available in the current placement", "pod", klog.KObj(pod), "node", nnn)
 		return nil, nil
 	}
 	node := []fwk.NodeInfo{nodeInfo}
@@ -465,15 +492,14 @@ func (a *SchedulingAlgorithm) findNodesThatPassFilters(
 	}
 
 	errCh := parallelize.NewResultChannel[error]()
-	stopOnHigherRank := len(rankedNodes) > 0 && !a.opportunisticBatchingEnabled(schedFramework) && !hasExtenderFilters(schedFramework)
+	ordered := len(rankedNodes) > 0
+	stopOnHigherRank := ordered && !a.opportunisticBatchingEnabled(schedFramework) && !hasExtenderFilters(schedFramework)
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(errors.New("findNodesThatPassFilters has completed"))
 
-	coordinator := newNodeFilterCoordinator(cancel, getRankedNode, numAllNodes, numNodesToFind, stopOnHigherRank, diagnosis)
-	// Parallelizer().Until dispatches work in static chunks, so we ignore its chunked piece
-	// index and claim sequential indices via coordinator.nextNode().
-	checkNode := func(_ int) {
-		i, rankedNode, ok := coordinator.nextNode()
+	coordinator := newNodeFilterCoordinator(cancel, getRankedNode, numAllNodes, numNodesToFind, ordered, stopOnHigherRank, diagnosis)
+	checkNode := func(i int) {
+		i, rankedNode, ok := coordinator.nextNode(i)
 		if !ok {
 			return
 		}
@@ -511,14 +537,17 @@ type nodeFilterResult struct {
 	status *fwk.Status
 }
 
-// nodeFilterCoordinator coordinates parallel node filtering in index and rank order.
-// Workers claim indices sequentially via nextNode and record results out of order,
-// while commitReadyLocked drains completed results in contiguous index order.
+// nodeFilterCoordinator coordinates parallel node filtering.
+// When ordered is true, workers claim indices sequentially via nextNode and record results out of
+// order, while commitReadyLocked drains completed results in contiguous index and rank order.
+// When ordered is false, recordResult commits each node result immediately without waiting for
+// earlier indices.
 type nodeFilterCoordinator struct {
 	cancel           context.CancelCauseFunc
 	getRankedNode    func(int) framework.NodeWithRank
 	numAllNodes      int
 	numNodesToFind   int32
+	ordered          bool
 	stopOnHigherRank bool
 
 	nextNodeIndex   atomic.Int32
@@ -536,16 +565,22 @@ func newNodeFilterCoordinator(
 	getRankedNode func(int) framework.NodeWithRank,
 	numAllNodes int,
 	numNodesToFind int32,
+	ordered bool,
 	stopOnHigherRank bool,
 	diagnosis *framework.Diagnosis,
 ) *nodeFilterCoordinator {
+	var results []nodeFilterResult
+	if ordered {
+		results = make([]nodeFilterResult, numAllNodes)
+	}
 	c := &nodeFilterCoordinator{
 		cancel:           cancel,
 		getRankedNode:    getRankedNode,
 		numAllNodes:      numAllNodes,
 		numNodesToFind:   numNodesToFind,
+		ordered:          ordered,
 		stopOnHigherRank: stopOnHigherRank,
-		results:          make([]nodeFilterResult, numAllNodes),
+		results:          results,
 		feasibleNodes:    make([]framework.NodeWithRank, 0, numNodesToFind),
 		diagnosis:        diagnosis,
 	}
@@ -553,8 +588,13 @@ func newNodeFilterCoordinator(
 	return c
 }
 
-func (c *nodeFilterCoordinator) nextNode() (int, framework.NodeWithRank, bool) {
-	i := int(c.nextNodeIndex.Add(1) - 1)
+func (c *nodeFilterCoordinator) nextNode(i int) (int, framework.NodeWithRank, bool) {
+	if !c.ordered {
+		return i, c.getRankedNode(i), true
+	}
+	// Parallelizer().Until dispatches work in static chunks, so when ordered is true we
+	// ignore its chunked index and claim sequential indices via nextNodeIndex.
+	i = int(c.nextNodeIndex.Add(1) - 1)
 	rankedNode := c.getRankedNode(i)
 	if int64(rankedNode.Rank) > c.minFeasibleRank.Load() {
 		// Do not cancel ctx here: earlier nodes (< i) with lower or equal rank may
@@ -568,6 +608,10 @@ func (c *nodeFilterCoordinator) recordResult(i int, rankedNode framework.NodeWit
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
+	if !c.ordered {
+		c.commitNodeLocked(rankedNode, status)
+		return
+	}
 	if c.stopOnHigherRank && status.IsSuccess() && int64(rankedNode.Rank) < c.minFeasibleRank.Load() {
 		c.minFeasibleRank.Store(int64(rankedNode.Rank))
 	}
@@ -587,28 +631,33 @@ func (c *nodeFilterCoordinator) commitReadyLocked() {
 			return
 		}
 		c.committedIdx++
-		if res.status.IsSuccess() {
+		c.commitNodeLocked(rankedCandidate, res.status)
+	}
+}
+
+func (c *nodeFilterCoordinator) commitNodeLocked(rankedCandidate framework.NodeWithRank, status *fwk.Status) {
+	if status.IsSuccess() {
+		if int32(len(c.feasibleNodes)) < c.numNodesToFind {
 			c.feasibleNodes = append(c.feasibleNodes, rankedCandidate)
 			if int32(len(c.feasibleNodes)) >= c.numNodesToFind {
 				c.cancel(errors.New("findNodesThatPassFilters has found enough nodes"))
-				return
 			}
-		} else {
-			c.diagnosis.NodeToStatus.Set(rankedCandidate.NodeInfo.Node().Name, res.status)
-			c.diagnosis.AddPluginStatus(res.status)
 		}
+	} else {
+		c.diagnosis.NodeToStatus.Set(rankedCandidate.NodeInfo.Node().Name, status)
+		c.diagnosis.AddPluginStatus(status)
 	}
 }
 
 // numNodesToFind decides how many feasible nodes Filter should collect, following
-// kube-scheduler's percentageOfNodesToScore policy. A profile that neither filters
-// through extenders nor scores has no use for a second candidate, so one is enough.
+// kube-scheduler's percentageOfNodesToScore policy. When no extenders filter nodes and scoring is
+// either unconfigured or skipped via firstFit, there is no use for a second candidate, so one is enough.
 func (a *SchedulingAlgorithm) numNodesToFind(schedFramework framework.Framework, numAllNodes int32) int32 {
 	if numAllNodes == 0 {
 		return 0
 	}
 
-	if !hasExtenderFilters(schedFramework) && !hasScoring(schedFramework) {
+	if !hasExtenderFilters(schedFramework) && (a.firstFit || !hasScoring(schedFramework)) {
 		return 1
 	}
 	return a.numFeasibleNodesToFind(schedFramework.PercentageOfNodesToScore(), numAllNodes)
@@ -643,21 +692,19 @@ func (a *SchedulingAlgorithm) numFeasibleNodesToFind(percentageOfNodesToScore *i
 
 // prepareAssumedPod returns the copy of podInfo that will be recorded as assumed (bound).
 // It doesn't modify the podInfo object in cache - the caller is responsible for storing the result.
-func (a *SchedulingAlgorithm) prepareAssumedPod(logger klog.Logger, state fwk.CycleState,
-	podInfo *framework.QueuedPodInfo, host string) *framework.QueuedPodInfo {
+func (a *SchedulingAlgorithm) prepareAssumedPod(state fwk.CycleState, podInfo *framework.QueuedPodInfo, host string) *framework.QueuedPodInfo {
 
 	assumedPodInfo := podInfo.DeepCopy()
 	assumedPodInfo.Pod.Spec.NodeName = host
 	if utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources) {
 		// If DRANodeAllocatableResources is enabled, copy the calculated node allocatable resource claim status
 		// from the cycle state to the assumed pod's status. This ensures that the scheduler's
-		// cached version of the pod reflects the node allocatable resources allocated by the DRA plugin
+		// cached version of the pod reflects the node allocatable resources allocated
 		// for this scheduling cycle, making this information available for NodeInfo cache update.
-		// Any potential NodeAllocatableResourceClaimStatuses from a previously failed scheduling attempt is overwritten.
+		// Any potential ExtraNodeAllocatableResources from a previously failed scheduling attempt is overwritten.
 		// This field is not explicitly cleared as the Pod object is reconstructed in handleSchedulingFailure()
 		// before re-queueing.
-		assumedPodInfo.Pod.Status.NodeAllocatableResourceClaimStatuses =
-			dynamicresources.ExtractPodNodeAllocatableResourceClaimStatus(logger, state, host)
+		assumedPodInfo.Pod.Status.ExtraNodeAllocatableResources = framework.GetExtraNodeAllocatableResources(state, host)
 	}
 	return assumedPodInfo
 }
@@ -724,14 +771,22 @@ func (a *SchedulingAlgorithm) AssumeAndReserveInCache(ctx context.Context, state
 	schedFramework framework.Framework, podInfo *framework.QueuedPodInfo,
 	scheduleResult ScheduleResult) (*framework.QueuedPodInfo, *fwk.Status) {
 
+	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) && compresource.IsPodResizeDeferred(podInfo.Pod) {
+		// A deferred resize pod is already bound, and the cache already counts its resources.
+		return podInfo.DeepCopy(), nil
+	}
 	logger := klog.FromContext(ctx)
 	host := scheduleResult.SuggestedHost
-	assumedPodInfo := a.prepareAssumedPod(logger, state, podInfo, host)
+	assumedPodInfo := a.prepareAssumedPod(state, podInfo, host)
 	if err := a.cache.AssumePod(logger, assumedPodInfo.Pod); err != nil {
 		logger.Error(err, "Scheduler cache AssumePod failed")
 		return assumedPodInfo, fwk.AsStatus(err)
 	}
-	schedFramework.DeleteNominatedPodIfExists(assumedPodInfo.Pod)
+	// When in-memory nomination tracking is active, keep the nomination until
+	// Reserve and Permit succeed in prepareForBindingCycle (or clear it on failure).
+	if !schedFramework.TracksNominationInMemory(assumedPodInfo.Pod) {
+		schedFramework.DeleteNominatedPodIfExists(assumedPodInfo.Pod)
+	}
 
 	if status := a.reserve(ctx, state, schedFramework, assumedPodInfo, podInfo.Pod, host); !status.IsSuccess() {
 		if err := a.UnreserveAndForgetFromCache(ctx, state, schedFramework, assumedPodInfo, host); err != nil {
@@ -746,6 +801,10 @@ func (a *SchedulingAlgorithm) AssumeAndReserveInCache(ctx context.Context, state
 func (a *SchedulingAlgorithm) UnreserveAndForgetFromCache(ctx context.Context, state fwk.CycleState,
 	schedFramework framework.Framework, assumedPodInfo *framework.QueuedPodInfo, nodeName string) error {
 
+	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) && compresource.IsPodResizeDeferred(assumedPodInfo.Pod) {
+		// AssumeAndReserveInCache neither assumed nor reserved a deferred resize pod.
+		return nil
+	}
 	logger := klog.FromContext(ctx)
 	schedFramework.RunReservePluginsUnreserve(ctx, state, assumedPodInfo.Pod, nodeName)
 	// No nomination restore here: a pod that fails after a cache assume goes back
@@ -768,7 +827,7 @@ func (a *SchedulingAlgorithm) AssumeAndReserveInSnapshot(ctx context.Context, st
 	logger := klog.FromContext(ctx)
 	host := scheduleResult.SuggestedHost
 
-	assumedPodInfo := a.prepareAssumedPod(logger, state, podInfo, host)
+	assumedPodInfo := a.prepareAssumedPod(state, podInfo, host)
 	if err := a.nodeInfoSnapshot.AssumePod(assumedPodInfo.PodInfo); err != nil {
 		logger.Error(err, "Scheduler snapshot AssumePod failed")
 		return fwk.AsStatus(err), nil

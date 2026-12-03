@@ -43,10 +43,25 @@ type stateCheckpoint struct {
 	checkpointManager checkpointmanager.CheckpointManager
 	checkpointName    string
 	lastChecksum      checksum.Checksum
+	// omitV1PodLevelResources leaves the pod-level resources out of the legacy V1 representation.
+	// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
+	omitV1PodLevelResources bool
 }
 
 // NewStateCheckpoint creates new State for keeping track of pod resource information with checkpoint backend
 func NewStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod)) (State, error) {
+	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, false)
+}
+
+// NewActuatedStateCheckpoint is NewStateCheckpoint for the actuated state, whose pod-level
+// resources are the effective resources of the pod cgroup. A kubelet that only reads the legacy V1
+// representation would take them for explicit pod-level resources, so they are left out of it.
+// TODO: Remove in v1.39 when the V1 checkpoint format is no longer supported.
+func NewActuatedStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod)) (State, error) {
+	return newStateCheckpoint(logger, stateDir, checkpointName, maskFn, true)
+}
+
+func newStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, maskFn func(*v1.Pod), omitV1PodLevelResources bool) (State, error) {
 	checkpointManager, err := checkpointmanager.NewCheckpointManager(stateDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize checkpoint manager for pod resource information tracking: %w", err)
@@ -60,10 +75,11 @@ func NewStateCheckpoint(logger klog.Logger, stateDir, checkpointName string, mas
 	}
 
 	stateCheckpoint := &stateCheckpoint{
-		cache:             newStateMemory(logger, pods, maskFn),
-		checkpointManager: checkpointManager,
-		checkpointName:    checkpointName,
-		lastChecksum:      checksum,
+		cache:                   newStateMemory(logger, pods, maskFn),
+		checkpointManager:       checkpointManager,
+		checkpointName:          checkpointName,
+		lastChecksum:            checksum,
+		omitV1PodLevelResources: omitV1PodLevelResources,
 	}
 
 	if migrated {
@@ -113,7 +129,7 @@ func (sc *stateCheckpoint) storeState(logger klog.Logger) error {
 	// The cache is not locked while the pods are encoded, since it never modifies a stored pod.
 	podList := sc.cache.toPodList()
 
-	checkpoint, err := NewCheckpointV2(podList)
+	checkpoint, err := NewCheckpointV2(podList, sc.omitV1PodLevelResources)
 	if err != nil {
 		return fmt.Errorf("failed to create checkpoint: %w", err)
 	}
@@ -145,6 +161,11 @@ func (sc *stateCheckpoint) GetPodVolumes(podUID types.UID) ([]v1.Volume, bool) {
 	return sc.cache.GetPodVolumes(podUID)
 }
 
+// GetContainer returns a copy of the stored container of the given type
+func (sc *stateCheckpoint) GetContainer(podUID types.UID, containerName string, containerType podutil.ContainerType) (*v1.Container, bool) {
+	return sc.cache.GetContainer(podUID, containerName, containerType)
+}
+
 // GetPodLevelResources returns current resources information at pod-level
 func (sc *stateCheckpoint) GetPodLevelResources(podUID types.UID) (*v1.ResourceRequirements, bool) {
 	return sc.cache.GetPodLevelResources(podUID)
@@ -165,12 +186,18 @@ func (sc *stateCheckpoint) GetPod(podUID types.UID) (*v1.Pod, bool) {
 	return sc.cache.GetPod(podUID)
 }
 
+// GetPodReadOnly returns a read-only reference to the stored pod without copying.
+// Callers must not mutate the returned pod or any of its nested fields.
+func (sc *stateCheckpoint) GetPodReadOnly(podUID types.UID) (*v1.Pod, bool) {
+	return sc.cache.GetPodReadOnly(podUID)
+}
+
 // HasPod returns whether there is resource information for the pod
 func (sc *stateCheckpoint) HasPod(podUID types.UID) bool {
 	return sc.cache.HasPod(podUID)
 }
 
-// SetContainer sets resources and volume mounts information for a pod's container
+// SetContainer stores a container of the given type
 func (sc *stateCheckpoint) SetContainer(logger klog.Logger, podUID types.UID, containerType podutil.ContainerType, container v1.Container) error {
 	err := sc.cache.SetContainer(logger, podUID, containerType, container)
 	if err != nil {
@@ -183,6 +210,15 @@ func (sc *stateCheckpoint) SetContainer(logger klog.Logger, podUID types.UID, co
 func (sc *stateCheckpoint) SetContainerResources(logger klog.Logger, podUID types.UID, containerName string, containerType podutil.ContainerType, resources v1.ResourceRequirements) error {
 	err := sc.cache.SetContainerResources(logger, podUID, containerName, containerType, resources)
 	if err != nil {
+		return err
+	}
+	return sc.storeState(logger)
+}
+
+// RemoveContainers removes the named containers of the given type
+func (sc *stateCheckpoint) RemoveContainers(logger klog.Logger, podUID types.UID, containerType podutil.ContainerType, containerNames ...string) error {
+	removed, err := sc.cache.removeContainers(logger, podUID, containerType, containerNames...)
+	if err != nil || !removed {
 		return err
 	}
 	return sc.storeState(logger)
@@ -266,6 +302,14 @@ func (sc *noopStateCheckpoint) GetPodVolumes(_ types.UID) ([]v1.Volume, bool) {
 	return nil, false
 }
 
+func (sc *noopStateCheckpoint) GetContainer(_ types.UID, _ string, _ podutil.ContainerType) (*v1.Container, bool) {
+	return nil, false
+}
+
+func (sc *noopStateCheckpoint) RemoveContainers(_ klog.Logger, _ types.UID, _ podutil.ContainerType, _ ...string) error {
+	return nil
+}
+
 func (sc *noopStateCheckpoint) GetPodLevelResources(_ types.UID) (*v1.ResourceRequirements, bool) {
 	return nil, false
 }
@@ -279,6 +323,10 @@ func (sc *noopStateCheckpoint) GetPodUIDs() []types.UID {
 }
 
 func (sc *noopStateCheckpoint) GetPod(_ types.UID) (*v1.Pod, bool) {
+	return nil, false
+}
+
+func (sc *noopStateCheckpoint) GetPodReadOnly(_ types.UID) (*v1.Pod, bool) {
 	return nil, false
 }
 

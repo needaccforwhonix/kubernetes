@@ -27,7 +27,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	operation "k8s.io/apimachinery/pkg/api/operation"
-	resource "k8s.io/apimachinery/pkg/api/resource"
 	safe "k8s.io/apimachinery/pkg/api/safe"
 	validate "k8s.io/apimachinery/pkg/api/validate"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -167,7 +166,7 @@ func RegisterValidations(scheme *runtime.Scheme) error {
 		(*corev1.Pod)(nil),
 		func(ctx context.Context, op operation.Operation, obj, oldObj interface{}) field.ErrorList {
 			switch op.Request.SubresourcePath() {
-			case "/", "/ephemeralcontainers", "/eviction", "/resize", "/status":
+			case "/", "/dynamic", "/ephemeralcontainers", "/eviction", "/resize", "/status":
 				return Validate_Pod(
 					ctx, op, nil, /* fldPath */
 					obj.(*corev1.Pod),
@@ -270,6 +269,60 @@ func RegisterValidations(scheme *runtime.Scheme) error {
 	return nil
 }
 
+var symbolsForCgroupMountMode = sets.New(corev1.CgroupMountModeReadOnly, corev1.CgroupMountModeReadWrite)
+
+// Validate_CgroupMountMode validates an instance of CgroupMountMode according
+// to declarative validation rules in the API schema.
+func Validate_CgroupMountMode(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.CgroupMountMode) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForCgroupMountMode, nil); len(e) != 0 {
+		errs = append(errs, e...)
+	}
+
+	return errs
+}
+
+// Validate_CgroupOptions validates an instance of CgroupOptions according
+// to declarative validation rules in the API schema.
+func Validate_CgroupOptions(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.CgroupOptions) (errs field.ErrorList) {
+
+	{ // field corev1.CgroupOptions.MountMode
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.CgroupMountMode,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_CgroupMountMode(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.CgroupOptions) *corev1.CgroupMountMode {
+				return oldObj.MountMode
+			})
+		errs = append(errs, fn(fldPath.Child("mountMode"), obj.MountMode, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
 // Validate_ConfigMap validates an instance of ConfigMap according
 // to declarative validation rules in the API schema.
 func Validate_ConfigMap(
@@ -364,6 +417,7 @@ func Validate_Container(
 		errs = append(errs, fn(fldPath.Child("securityContext"), obj.SecurityContext, oldVal, oldObj != nil)...)
 	}
 
+	// field corev1.Container.HostCgroupNamespace has no validation
 	// field corev1.Container.Stdin has no validation
 	// field corev1.Container.StdinOnce has no validation
 	// field corev1.Container.TTY has no validation
@@ -494,6 +548,7 @@ func Validate_EphemeralContainerCommon(
 		errs = append(errs, fn(fldPath.Child("securityContext"), obj.SecurityContext, oldVal, oldObj != nil)...)
 	}
 
+	// field corev1.EphemeralContainerCommon.HostCgroupNamespace has no validation
 	// field corev1.EphemeralContainerCommon.Stdin has no validation
 	// field corev1.EphemeralContainerCommon.StdinOnce has no validation
 	// field corev1.EphemeralContainerCommon.TTY has no validation
@@ -631,6 +686,74 @@ func Validate_EvictionResponder(
 	return errs
 }
 
+// Validate_ExtraNodeAllocatableResource validates an instance of ExtraNodeAllocatableResource according
+// to declarative validation rules in the API schema.
+func Validate_ExtraNodeAllocatableResource(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.ExtraNodeAllocatableResource) (errs field.ErrorList) {
+
+	// field corev1.ExtraNodeAllocatableResource.ContainerName has no validation
+
+	{ // field corev1.ExtraNodeAllocatableResource.Requests
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj corev1.ResourceList,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalMap(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.ExtraNodeAllocatableResource) corev1.ResourceList {
+				return oldObj.Requests
+			})
+		errs = append(errs, fn(fldPath.Child("requests"), obj.Requests, oldVal, oldObj != nil)...)
+	}
+
+	{ // field corev1.ExtraNodeAllocatableResource.Limits
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj corev1.ResourceList,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredMap(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.ExtraNodeAllocatableResource) corev1.ResourceList {
+				return oldObj.Limits
+			})
+		errs = append(errs, fn(fldPath.Child("limits"), obj.Limits, oldVal, oldObj != nil)...)
+	}
+
+	return errs
+}
+
 // Validate_LimitRange validates an instance of LimitRange according
 // to declarative validation rules in the API schema.
 func Validate_LimitRange(
@@ -753,321 +876,6 @@ func Validate_Node(
 	}
 
 	// field corev1.Node.Status has no validation
-	return errs
-}
-
-// Validate_NodeAllocatableMappedResources validates an instance of NodeAllocatableMappedResources according
-// to declarative validation rules in the API schema.
-func Validate_NodeAllocatableMappedResources(
-	ctx context.Context, op operation.Operation, fldPath *field.Path,
-	obj, oldObj *corev1.NodeAllocatableMappedResources) (errs field.ErrorList) {
-
-	{ // field corev1.NodeAllocatableMappedResources.Name
-		fn := func(
-			fldPath *field.Path,
-			obj, oldObj *corev1.ResourceName,
-			oldValueCorrelated bool) (errs field.ErrorList) {
-			// don't revalidate unchanged data
-			if oldValueCorrelated && op.Type == operation.Update {
-				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
-					return nil
-				}
-			}
-			// call field-attached validations
-			earlyReturn := false
-			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
-				errs = append(errs, e...)
-				earlyReturn = true
-			}
-			if earlyReturn {
-				return // do not proceed
-			}
-			return
-		}
-		oldVal := safe.Field(oldObj,
-			func(oldObj *corev1.NodeAllocatableMappedResources) *corev1.ResourceName {
-				return &oldObj.Name
-			})
-		errs = append(errs, fn(fldPath.Child("name"), &obj.Name, oldVal, oldObj != nil)...)
-	}
-
-	{ // field corev1.NodeAllocatableMappedResources.Quantity
-		fn := func(
-			fldPath *field.Path,
-			obj, oldObj *resource.Quantity,
-			oldValueCorrelated bool) (errs field.ErrorList) {
-			// don't revalidate unchanged data
-			if oldValueCorrelated && op.Type == operation.Update {
-				if validate.SemanticDeepEqual(obj, oldObj) {
-					return nil
-				}
-			}
-			// call field-attached validations
-			earlyReturn := false
-			if e := validate.RequiredPointer(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
-				errs = append(errs, e...)
-				earlyReturn = true
-			}
-			if earlyReturn {
-				return // do not proceed
-			}
-			return
-		}
-		oldVal := safe.Field(oldObj,
-			func(oldObj *corev1.NodeAllocatableMappedResources) *resource.Quantity {
-				return oldObj.Quantity
-			})
-		errs = append(errs, fn(fldPath.Child("quantity"), obj.Quantity, oldVal, oldObj != nil)...)
-	}
-
-	return errs
-}
-
-// Validate_NodeAllocatableOverheadResources validates an instance of NodeAllocatableOverheadResources according
-// to declarative validation rules in the API schema.
-func Validate_NodeAllocatableOverheadResources(
-	ctx context.Context, op operation.Operation, fldPath *field.Path,
-	obj, oldObj *corev1.NodeAllocatableOverheadResources) (errs field.ErrorList) {
-
-	{ // field corev1.NodeAllocatableOverheadResources.Name
-		fn := func(
-			fldPath *field.Path,
-			obj, oldObj *corev1.ResourceName,
-			oldValueCorrelated bool) (errs field.ErrorList) {
-			// don't revalidate unchanged data
-			if oldValueCorrelated && op.Type == operation.Update {
-				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
-					return nil
-				}
-			}
-			// call field-attached validations
-			earlyReturn := false
-			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
-				errs = append(errs, e...)
-				earlyReturn = true
-			}
-			if earlyReturn {
-				return // do not proceed
-			}
-			return
-		}
-		oldVal := safe.Field(oldObj,
-			func(oldObj *corev1.NodeAllocatableOverheadResources) *corev1.ResourceName {
-				return &oldObj.Name
-			})
-		errs = append(errs, fn(fldPath.Child("name"), &obj.Name, oldVal, oldObj != nil)...)
-	}
-
-	{ // field corev1.NodeAllocatableOverheadResources.PerPod
-		fn := func(
-			fldPath *field.Path,
-			obj, oldObj *resource.Quantity,
-			oldValueCorrelated bool) (errs field.ErrorList) {
-			// don't revalidate unchanged data
-			if oldValueCorrelated && op.Type == operation.Update {
-				if validate.SemanticDeepEqual(obj, oldObj) {
-					return nil
-				}
-			}
-			// call field-attached validations
-			earlyReturn := false
-			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
-				earlyReturn = true
-			}
-			if earlyReturn {
-				return // do not proceed
-			}
-			return
-		}
-		oldVal := safe.Field(oldObj,
-			func(oldObj *corev1.NodeAllocatableOverheadResources) *resource.Quantity {
-				return oldObj.PerPod
-			})
-		errs = append(errs, fn(fldPath.Child("perPod"), obj.PerPod, oldVal, oldObj != nil)...)
-	}
-
-	{ // field corev1.NodeAllocatableOverheadResources.PerContainer
-		fn := func(
-			fldPath *field.Path,
-			obj, oldObj *resource.Quantity,
-			oldValueCorrelated bool) (errs field.ErrorList) {
-			// don't revalidate unchanged data
-			if oldValueCorrelated && op.Type == operation.Update {
-				if validate.SemanticDeepEqual(obj, oldObj) {
-					return nil
-				}
-			}
-			// call field-attached validations
-			earlyReturn := false
-			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
-				earlyReturn = true
-			}
-			if earlyReturn {
-				return // do not proceed
-			}
-			return
-		}
-		oldVal := safe.Field(oldObj,
-			func(oldObj *corev1.NodeAllocatableOverheadResources) *resource.Quantity {
-				return oldObj.PerContainer
-			})
-		errs = append(errs, fn(fldPath.Child("perContainer"), obj.PerContainer, oldVal, oldObj != nil)...)
-	}
-
-	return errs
-}
-
-// Validate_NodeAllocatableResourceClaimStatus validates an instance of NodeAllocatableResourceClaimStatus according
-// to declarative validation rules in the API schema.
-func Validate_NodeAllocatableResourceClaimStatus(
-	ctx context.Context, op operation.Operation, fldPath *field.Path,
-	obj, oldObj *corev1.NodeAllocatableResourceClaimStatus) (errs field.ErrorList) {
-
-	{ // field corev1.NodeAllocatableResourceClaimStatus.ResourceClaimName
-		fn := func(
-			fldPath *field.Path,
-			obj, oldObj *string,
-			oldValueCorrelated bool) (errs field.ErrorList) {
-			// don't revalidate unchanged data
-			if oldValueCorrelated && op.Type == operation.Update {
-				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
-					return nil
-				}
-			}
-			// call field-attached validations
-			earlyReturn := false
-			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
-				errs = append(errs, e...)
-				earlyReturn = true
-			}
-			if earlyReturn {
-				return // do not proceed
-			}
-			return
-		}
-		oldVal := safe.Field(oldObj,
-			func(oldObj *corev1.NodeAllocatableResourceClaimStatus) *string {
-				return &oldObj.ResourceClaimName
-			})
-		errs = append(errs, fn(fldPath.Child("resourceClaimName"), &obj.ResourceClaimName, oldVal, oldObj != nil)...)
-	}
-
-	{ // field corev1.NodeAllocatableResourceClaimStatus.Containers
-		fn := func(
-			fldPath *field.Path,
-			obj, oldObj []string,
-			oldValueCorrelated bool) (errs field.ErrorList) {
-			// don't revalidate unchanged data
-			if oldValueCorrelated && op.Type == operation.Update {
-				if validate.SemanticDeepEqual(obj, oldObj) {
-					return nil
-				}
-			}
-			// call field-attached validations
-			earlyReturn := false
-			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
-				earlyReturn = true
-			}
-			if earlyReturn {
-				return // do not proceed
-			}
-			// lists with set semantics require unique values
-			if e := validate.ValSliceUnique(ctx, op, fldPath, obj, oldObj, validate.DirectEqual); len(e) != 0 {
-				errs = append(errs, e...)
-			}
-			return
-		}
-		oldVal := safe.Field(oldObj,
-			func(oldObj *corev1.NodeAllocatableResourceClaimStatus) []string {
-				return oldObj.Containers
-			})
-		errs = append(errs, fn(fldPath.Child("containers"), obj.Containers, oldVal, oldObj != nil)...)
-	}
-
-	{ // field corev1.NodeAllocatableResourceClaimStatus.Mapping
-		fn := func(
-			fldPath *field.Path,
-			obj, oldObj []corev1.NodeAllocatableMappedResources,
-			oldValueCorrelated bool) (errs field.ErrorList) {
-			// don't revalidate unchanged data
-			if oldValueCorrelated && op.Type == operation.Update {
-				if validate.SemanticDeepEqual(obj, oldObj) {
-					return nil
-				}
-			}
-			// call field-attached validations
-			earlyReturn := false
-			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
-				earlyReturn = true
-			}
-			if earlyReturn {
-				return // do not proceed
-			}
-			// lists with map semantics require unique keys
-			if e := validate.ValSliceUnique(ctx, op, fldPath, obj, oldObj,
-				func(a *corev1.NodeAllocatableMappedResources, b *corev1.NodeAllocatableMappedResources) bool {
-					return a.Name == b.Name
-				}); len(e) != 0 {
-				errs = append(errs, e...)
-			}
-			// iterate the list and call the type's validation function
-			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj,
-				func(a *corev1.NodeAllocatableMappedResources, b *corev1.NodeAllocatableMappedResources) bool {
-					return a.Name == b.Name
-				}, validate.SemanticDeepEqual, Validate_NodeAllocatableMappedResources); len(e) != 0 {
-				errs = append(errs, e...)
-			}
-			return
-		}
-		oldVal := safe.Field(oldObj,
-			func(oldObj *corev1.NodeAllocatableResourceClaimStatus) []corev1.NodeAllocatableMappedResources {
-				return oldObj.Mapping
-			})
-		errs = append(errs, fn(fldPath.Child("mapping"), obj.Mapping, oldVal, oldObj != nil)...)
-	}
-
-	{ // field corev1.NodeAllocatableResourceClaimStatus.Overhead
-		fn := func(
-			fldPath *field.Path,
-			obj, oldObj []corev1.NodeAllocatableOverheadResources,
-			oldValueCorrelated bool) (errs field.ErrorList) {
-			// don't revalidate unchanged data
-			if oldValueCorrelated && op.Type == operation.Update {
-				if validate.SemanticDeepEqual(obj, oldObj) {
-					return nil
-				}
-			}
-			// call field-attached validations
-			earlyReturn := false
-			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
-				earlyReturn = true
-			}
-			if earlyReturn {
-				return // do not proceed
-			}
-			// lists with map semantics require unique keys
-			if e := validate.ValSliceUnique(ctx, op, fldPath, obj, oldObj,
-				func(a *corev1.NodeAllocatableOverheadResources, b *corev1.NodeAllocatableOverheadResources) bool {
-					return a.Name == b.Name
-				}); len(e) != 0 {
-				errs = append(errs, e...)
-			}
-			// iterate the list and call the type's validation function
-			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj,
-				func(a *corev1.NodeAllocatableOverheadResources, b *corev1.NodeAllocatableOverheadResources) bool {
-					return a.Name == b.Name
-				}, validate.SemanticDeepEqual, Validate_NodeAllocatableOverheadResources); len(e) != 0 {
-				errs = append(errs, e...)
-			}
-			return
-		}
-		oldVal := safe.Field(oldObj,
-			func(oldObj *corev1.NodeAllocatableResourceClaimStatus) []corev1.NodeAllocatableOverheadResources {
-				return oldObj.Overhead
-			})
-		errs = append(errs, fn(fldPath.Child("overhead"), obj.Overhead, oldVal, oldObj != nil)...)
-	}
-
 	return errs
 }
 
@@ -1457,6 +1265,21 @@ func Validate_Pod(
 	return errs
 }
 
+var symbolsForPodNetwork = sets.New(corev1.PodNetworkDefault, corev1.PodNetworkIsolated)
+
+// Validate_PodNetwork validates an instance of PodNetwork according
+// to declarative validation rules in the API schema.
+func Validate_PodNetwork(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.PodNetwork) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForPodNetwork, nil); len(e) != 0 {
+		errs = append(errs, e...)
+	}
+
+	return errs
+}
+
 // Validate_PodSecurityContext validates an instance of PodSecurityContext according
 // to declarative validation rules in the API schema.
 func Validate_PodSecurityContext(
@@ -1807,6 +1630,36 @@ func Validate_PodSpec(
 		errs = append(errs, fn(fldPath.Child("evictionResponders"), obj.EvictionResponders, oldVal, oldObj != nil)...)
 	}
 
+	{ // field corev1.PodSpec.PodNetwork
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PodNetwork,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_PodNetwork(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) *corev1.PodNetwork {
+				return oldObj.PodNetwork
+			})
+		errs = append(errs, fn(fldPath.Child("podNetwork"), obj.PodNetwork, oldVal, oldObj != nil)...)
+	}
+
 	return errs
 }
 
@@ -1837,10 +1690,10 @@ func Validate_PodStatus(
 	// field corev1.PodStatus.AllocatedResources has no validation
 	// field corev1.PodStatus.Resources has no validation
 
-	{ // field corev1.PodStatus.NodeAllocatableResourceClaimStatuses
+	{ // field corev1.PodStatus.ExtraNodeAllocatableResources
 		fn := func(
 			fldPath *field.Path,
-			obj, oldObj []corev1.NodeAllocatableResourceClaimStatus,
+			obj, oldObj []corev1.ExtraNodeAllocatableResource,
 			oldValueCorrelated bool) (errs field.ErrorList) {
 			// don't revalidate unchanged data
 			if oldValueCorrelated && op.Type == operation.Update {
@@ -1858,25 +1711,25 @@ func Validate_PodStatus(
 			}
 			// lists with map semantics require unique keys
 			if e := validate.ValSliceUnique(ctx, op, fldPath, obj, oldObj,
-				func(a *corev1.NodeAllocatableResourceClaimStatus, b *corev1.NodeAllocatableResourceClaimStatus) bool {
-					return a.ResourceClaimName == b.ResourceClaimName
+				func(a *corev1.ExtraNodeAllocatableResource, b *corev1.ExtraNodeAllocatableResource) bool {
+					return a.ContainerName == b.ContainerName
 				}); len(e) != 0 {
 				errs = append(errs, e...)
 			}
 			// iterate the list and call the type's validation function
 			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj,
-				func(a *corev1.NodeAllocatableResourceClaimStatus, b *corev1.NodeAllocatableResourceClaimStatus) bool {
-					return a.ResourceClaimName == b.ResourceClaimName
-				}, validate.SemanticDeepEqual, Validate_NodeAllocatableResourceClaimStatus); len(e) != 0 {
+				func(a *corev1.ExtraNodeAllocatableResource, b *corev1.ExtraNodeAllocatableResource) bool {
+					return a.ContainerName == b.ContainerName
+				}, validate.SemanticDeepEqual, Validate_ExtraNodeAllocatableResource); len(e) != 0 {
 				errs = append(errs, e...)
 			}
 			return
 		}
 		oldVal := safe.Field(oldObj,
-			func(oldObj *corev1.PodStatus) []corev1.NodeAllocatableResourceClaimStatus {
-				return oldObj.NodeAllocatableResourceClaimStatuses
+			func(oldObj *corev1.PodStatus) []corev1.ExtraNodeAllocatableResource {
+				return oldObj.ExtraNodeAllocatableResources
 			})
-		errs = append(errs, fn(fldPath.Child("nodeAllocatableResourceClaimStatuses"), obj.NodeAllocatableResourceClaimStatuses, oldVal, oldObj != nil)...)
+		errs = append(errs, fn(fldPath.Child("extraNodeAllocatableResources"), obj.ExtraNodeAllocatableResources, oldVal, oldObj != nil)...)
 	}
 
 	{ // field corev1.PodStatus.VolumeStatuses
@@ -2008,6 +1861,21 @@ func Validate_PodTemplateSpec(
 	return errs
 }
 
+var symbolsForPodVolumeHostPhase = sets.New(corev1.PodVolumeHostMounted, corev1.PodVolumeHostPending, corev1.PodVolumeHostUnmounting)
+
+// Validate_PodVolumeHostPhase validates an instance of PodVolumeHostPhase according
+// to declarative validation rules in the API schema.
+func Validate_PodVolumeHostPhase(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.PodVolumeHostPhase) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForPodVolumeHostPhase, nil); len(e) != 0 {
+		errs = append(errs, e...)
+	}
+
+	return errs
+}
+
 // Validate_PodVolumeStatus validates an instance of PodVolumeStatus according
 // to declarative validation rules in the API schema.
 func Validate_PodVolumeStatus(
@@ -2071,6 +1939,36 @@ func Validate_PodVolumeStatus(
 				return oldObj.HealthStatus
 			})
 		errs = append(errs, fn(fldPath.Child("healthStatus"), obj.HealthStatus, oldVal, oldObj != nil)...)
+	}
+
+	{ // field corev1.PodVolumeStatus.HostPhase
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PodVolumeHostPhase,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalValue(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_PodVolumeHostPhase(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodVolumeStatus) *corev1.PodVolumeHostPhase {
+				return &oldObj.HostPhase
+			})
+		errs = append(errs, fn(fldPath.Child("hostPhase"), &obj.HostPhase, oldVal, oldObj != nil)...)
 	}
 
 	return errs
@@ -2499,6 +2397,37 @@ func Validate_SecurityContext(
 	}
 
 	// field corev1.SecurityContext.AppArmorProfile has no validation
+
+	{ // field corev1.SecurityContext.CgroupOptions
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.CgroupOptions,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_CgroupOptions(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.SecurityContext) *corev1.CgroupOptions {
+				return oldObj.CgroupOptions
+			})
+		errs = append(errs, fn(fldPath.Child("cgroupOptions"), obj.CgroupOptions, oldVal, oldObj != nil)...)
+	}
+
 	return errs
 }
 

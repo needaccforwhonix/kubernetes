@@ -88,6 +88,9 @@ type manager struct {
 type podResizeConditions struct {
 	PodResizePending    *v1.PodCondition
 	PodResizeInProgress *v1.PodCondition
+	// clearSchedEvalCond is set when a resize is cleared or deferred due to insufficient resources,
+	// so that the next status update removes SchedulerEvaluationCompleted.
+	clearSchedEvalCond bool
 }
 
 func (prc podResizeConditions) List() []*v1.PodCondition {
@@ -188,25 +191,38 @@ type Manager interface {
 	SetPodResizePendingCondition(podUID types.UID, reason, message string, observedGeneration int64) bool
 
 	// SetPodResizeInProgressCondition caches the last PodResizeInProgress condition for the pod.
-	// This function does not update observedGeneration if the condition already exists, nor does
-	// it allow the reason or message to be cleared.
-	// It returns true if the condition is modified as a result of this call, and it returns
-	// the observedGeneration of the condition.
-	SetPodResizeInProgressCondition(podUID types.UID, reason, message string, observedGeneration int64) (int64, bool)
+	// The observedGeneration is the generation of the resize in progress. A newer generation starts
+	// a new resize, which resets the reason and message to the given ones. Otherwise an empty
+	// reason and message keep those of the condition (e.g. an error). A call for an older
+	// generation than the condition's is ignored. A generation of 0 is unknown, and keeps the
+	// generation of the condition.
+	// It returns whether the condition is modified as a result of this call, and whether this call
+	// started a new resize: the condition didn't exist, or had an older observedGeneration.
+	SetPodResizeInProgressCondition(podUID types.UID, reason, message string, observedGeneration int64) (updated, started bool)
 
 	// ClearPodResizePendingCondition clears the PodResizePending condition for the pod from the cache.
 	ClearPodResizePendingCondition(podUID types.UID, resolution metrics.DeferredResizeResolution)
 
-	// ClearPodResizeInProgressCondition clears the PodResizeInProgress condition for the pod from the cache.
+	// ClearPodResizeInProgressCondition clears the PodResizeInProgress condition for the pod from the cache,
+	// unless it is for a newer generation than observedGeneration. A generation of 0 is unknown, and
+	// clears any condition.
 	// If the condition was cleared, it returns the observedGeneration of the cleared condition and true.
 	// Otherwise it returns zero and false.
-	ClearPodResizeInProgressCondition(podUID types.UID) (int64, bool)
+	ClearPodResizeInProgressCondition(podUID types.UID, observedGeneration int64) (int64, bool)
 
 	// IsPodResizeDeferred returns true if the pod resize is currently deferred.
 	IsPodResizeDeferred(podUID types.UID) bool
 
 	// IsPodResizeInfeasible returns true if the pod resize is infeasible.
 	IsPodResizeInfeasible(podUID types.UID) bool
+
+	// ClearSchedulerEvaluationCompletedCondition arms removal of the SchedulerEvaluationCompleted
+	// condition on the next status sync if the pod currently has it set.
+	ClearSchedulerEvaluationCompletedCondition(podUID types.UID)
+
+	// ShouldClearSchedulerEvaluationCompleted returns true if a deferred resize re-evaluation
+	// armed removal of the SchedulerEvaluationCompleted condition on the next status sync.
+	ShouldClearSchedulerEvaluationCompleted(podUID types.UID) bool
 
 	// BackfillPodResizeConditions backfills the status manager's resize conditions by reading them from the
 	// provided pods' statuses.
@@ -232,7 +248,7 @@ func NewManager(kubeClient clientset.Interface, podManager PodManager, podDeleti
 // isPodStatusByKubeletEqual returns true if the given pod statuses are equal, ignoring
 // fields not managed by the kubelet (including non-kubelet-owned pod conditions,
 // ResourceClaimStatuses, ExtendedResourceClaimStatus, and
-// NodeAllocatableResourceClaimStatuses). Statuses are assumed to be
+// ExtraNodeAllocatableResources). Statuses are assumed to be
 // normalized before calling this function.
 func isPodStatusByKubeletEqual(oldStatus, status *v1.PodStatus) bool {
 	oldCopy := oldStatus.DeepCopy()
@@ -255,7 +271,8 @@ func isPodStatusByKubeletEqual(oldStatus, status *v1.PodStatus) bool {
 	}
 	for _, newCondition := range newConditions {
 		oldCondition := oldConditions[newCondition.Type]
-		if oldCondition == nil || oldCondition.Status != newCondition.Status || oldCondition.Message != newCondition.Message || oldCondition.Reason != newCondition.Reason {
+		if oldCondition == nil || oldCondition.Status != newCondition.Status || oldCondition.Message != newCondition.Message || oldCondition.Reason != newCondition.Reason ||
+			oldCondition.ObservedGeneration != newCondition.ObservedGeneration {
 			return false
 		}
 	}
@@ -265,8 +282,8 @@ func isPodStatusByKubeletEqual(oldStatus, status *v1.PodStatus) bool {
 	oldCopy.ResourceClaimStatuses = status.ResourceClaimStatuses
 	// ExtendedResourceClaimStatus is not owned and not modified by kubelet.
 	oldCopy.ExtendedResourceClaimStatus = status.ExtendedResourceClaimStatus
-	// NodeAllocatableResourceClaimStatuses is not owned and not modified by kubelet.
-	oldCopy.NodeAllocatableResourceClaimStatuses = status.NodeAllocatableResourceClaimStatuses
+	// ExtraNodeAllocatableResources is not owned and not modified by kubelet.
+	oldCopy.ExtraNodeAllocatableResources = status.ExtraNodeAllocatableResources
 
 	return apiequality.Semantic.DeepEqual(oldCopy, status)
 }
@@ -330,6 +347,7 @@ func (m *manager) SetPodResizePendingCondition(podUID types.UID, reason, message
 	m.podResizeConditions[podUID] = podResizeConditions{
 		PodResizePending:    updatedPodResizeCondition(v1.PodResizePending, m.podResizeConditions[podUID].PodResizePending, reason, message, observedGeneration),
 		PodResizeInProgress: m.podResizeConditions[podUID].PodResizeInProgress,
+		clearSchedEvalCond:  m.podResizeConditions[podUID].clearSchedEvalCond,
 	}
 
 	if previousCondition == nil {
@@ -340,29 +358,41 @@ func (m *manager) SetPodResizePendingCondition(podUID types.UID, reason, message
 	}
 }
 
-// This function does not update observedGeneration if the condition already exists, nor does
-// it allow the reason or message to be cleared.
-// It returns true if the condition is modified as a result of this call, and it returns
-// the observedGeneration of the condition.
-func (m *manager) SetPodResizeInProgressCondition(podUID types.UID, reason, message string, observedGeneration int64) (int64, bool) {
+// SetPodResizeInProgressCondition caches the last PodResizeInProgress condition for the pod.
+// The observedGeneration is the generation of the resize in progress. A newer generation starts
+// a new resize, which resets the reason and message to the given ones. Otherwise an empty
+// reason and message keep those of the condition (e.g. an error). A call for an older
+// generation than the condition's is ignored. A generation of 0 is unknown, and keeps the
+// generation of the condition.
+// It returns whether the condition is modified as a result of this call, and whether this call
+// started a new resize: the condition didn't exist, or had an older observedGeneration.
+func (m *manager) SetPodResizeInProgressCondition(podUID types.UID, reason, message string, observedGeneration int64) (updated, started bool) {
 	m.podStatusesLock.Lock()
 	defer m.podStatusesLock.Unlock()
 
 	previousCondition := m.podResizeConditions[podUID].PodResizeInProgress
-	if c := m.podResizeConditions[podUID].PodResizeInProgress; c != nil {
-		// Preserve the old reason, message if they exist.
-		if reason == "" && message == "" {
-			reason = c.Reason
-			message = c.Message
+	if previousCondition != nil {
+		if observedGeneration == 0 {
+			observedGeneration = previousCondition.ObservedGeneration
+		} else if observedGeneration < previousCondition.ObservedGeneration {
+			// A newer resize has started since, e.g. while a sync actuated an older one.
+			return false, false
 		}
-		// The observedGeneration is always preserved. To update it, the caller must
-		// clear the existing condition first.
-		observedGeneration = c.ObservedGeneration
+	}
+	started = previousCondition == nil || previousCondition.ObservedGeneration != observedGeneration
+	oldCondition := previousCondition
+	if started {
+		// A new resize starts a new transition.
+		oldCondition = nil
+	} else if reason == "" && message == "" {
+		reason = previousCondition.Reason
+		message = previousCondition.Message
 	}
 
 	m.podResizeConditions[podUID] = podResizeConditions{
-		PodResizeInProgress: updatedPodResizeCondition(v1.PodResizeInProgress, m.podResizeConditions[podUID].PodResizeInProgress, reason, message, observedGeneration),
+		PodResizeInProgress: updatedPodResizeCondition(v1.PodResizeInProgress, oldCondition, reason, message, observedGeneration),
 		PodResizePending:    m.podResizeConditions[podUID].PodResizePending,
+		clearSchedEvalCond:  m.podResizeConditions[podUID].clearSchedEvalCond,
 	}
 
 	if previousCondition == nil {
@@ -373,7 +403,7 @@ func (m *manager) SetPodResizeInProgressCondition(podUID types.UID, reason, mess
 		previousCondition.LastTransitionTime = m.podResizeConditions[podUID].PodResizeInProgress.LastTransitionTime
 	}
 
-	return observedGeneration, !reflect.DeepEqual(previousCondition, m.podResizeConditions[podUID].PodResizeInProgress)
+	return !reflect.DeepEqual(previousCondition, m.podResizeConditions[podUID].PodResizeInProgress), started
 }
 
 func (m *manager) observeDeferredResizeDuration(podUID types.UID, cond *v1.PodCondition, resolution metrics.DeferredResizeResolution) {
@@ -403,19 +433,27 @@ func (m *manager) ClearPodResizePendingCondition(podUID types.UID, resolution me
 	m.podResizeConditions[podUID] = podResizeConditions{
 		PodResizeInProgress: m.podResizeConditions[podUID].PodResizeInProgress,
 		PodResizePending:    nil,
+		clearSchedEvalCond:  utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption),
 	}
 
 	m.observePendingResizeCount()
 }
 
-// ClearPodResizeInProgressCondition clears the PodResizeInProgress condition for the pod from the cache.
+// ClearPodResizeInProgressCondition clears the PodResizeInProgress condition for the pod from the cache,
+// unless it is for a newer generation than observedGeneration. A generation of 0 is unknown, and
+// clears any condition.
 // If the condition was cleared, it returns the observedGeneration of the cleared condition and true.
 // Otherwise it returns zero and false.
-func (m *manager) ClearPodResizeInProgressCondition(podUID types.UID) (int64, bool) {
+func (m *manager) ClearPodResizeInProgressCondition(podUID types.UID, observedGeneration int64) (int64, bool) {
 	m.podStatusesLock.Lock()
 	defer m.podStatusesLock.Unlock()
 
-	if m.podResizeConditions[podUID].PodResizeInProgress == nil {
+	condition := m.podResizeConditions[podUID].PodResizeInProgress
+	if condition == nil {
+		return 0, false
+	}
+	if observedGeneration != 0 && observedGeneration < condition.ObservedGeneration {
+		// A newer resize has started since, e.g. while a sync actuated an older one.
 		return 0, false
 	}
 
@@ -423,10 +461,33 @@ func (m *manager) ClearPodResizeInProgressCondition(podUID types.UID) (int64, bo
 	m.podResizeConditions[podUID] = podResizeConditions{
 		PodResizePending:    m.podResizeConditions[podUID].PodResizePending,
 		PodResizeInProgress: nil,
+		clearSchedEvalCond:  m.podResizeConditions[podUID].clearSchedEvalCond,
 	}
 
 	m.recordInProgressResizeCount()
 	return generation, true
+}
+
+func (m *manager) shouldClearSchedEvalCond(podUID types.UID) bool {
+	conds := m.podResizeConditions[podUID]
+	return conds.clearSchedEvalCond || conds.PodResizePending == nil || conds.PodResizePending.Reason != v1.PodReasonDeferred
+}
+
+func (m *manager) getClearSchedEvalCond(podUID types.UID) bool {
+	m.podStatusesLock.RLock()
+	defer m.podStatusesLock.RUnlock()
+
+	return m.shouldClearSchedEvalCond(podUID)
+}
+
+func (m *manager) resetClearSchedEvalCond(podUID types.UID) {
+	m.podStatusesLock.Lock()
+	defer m.podStatusesLock.Unlock()
+
+	if conds, ok := m.podResizeConditions[podUID]; ok && conds.clearSchedEvalCond {
+		conds.clearSchedEvalCond = false
+		m.podResizeConditions[podUID] = conds
+	}
 }
 
 func (m *manager) BackfillPodResizeConditions(pods []*v1.Pod) {
@@ -476,6 +537,37 @@ func (m *manager) IsPodResizeInfeasible(podUID types.UID) bool {
 	return m.podResizeConditions[podUID].PodResizePending != nil && m.podResizeConditions[podUID].PodResizePending.Reason == v1.PodReasonInfeasible
 }
 
+func (m *manager) ClearSchedulerEvaluationCompletedCondition(podUID types.UID) {
+	if !utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) {
+		return
+	}
+	m.podStatusesLock.Lock()
+	defer m.podStatusesLock.Unlock()
+
+	// Check podManager since SchedulerEvaluationCompleted is scheduler-owned and not cached in podResizeConditions,
+	// avoiding arming clearSchedEvalCond before the scheduler has set the condition.
+	pod, ok := m.podManager.GetPodByUID(podUID)
+	if !ok {
+		return
+	}
+	if slices.ContainsFunc(pod.Status.Conditions, func(c v1.PodCondition) bool {
+		return c.Type == v1.SchedulerEvaluationCompleted &&
+			c.Status == v1.ConditionTrue &&
+			c.Reason == v1.PodReasonDeferredPodResize
+	}) {
+		conds := m.podResizeConditions[podUID]
+		conds.clearSchedEvalCond = true
+		m.podResizeConditions[podUID] = conds
+	}
+}
+
+func (m *manager) ShouldClearSchedulerEvaluationCompleted(podUID types.UID) bool {
+	m.podStatusesLock.RLock()
+	defer m.podStatusesLock.RUnlock()
+
+	return m.podResizeConditions[podUID].clearSchedEvalCond
+}
+
 func (m *manager) GetPodStatus(uid types.UID) (v1.PodStatus, bool) {
 	m.podStatusesLock.RLock()
 	defer m.podStatusesLock.RUnlock()
@@ -500,10 +592,24 @@ func (m *manager) SetPodStatus(logger klog.Logger, pod *v1.Pod, status v1.PodSta
 	// Set the observedGeneration for this pod status.
 	status.ObservedGeneration = podutil.CalculatePodStatusObservedGeneration(pod)
 
+	// Remove SchedulerEvaluationCompleted for deferred resize once the resize is re-evaluated or no longer
+	// Deferred, and force an API update so the removal is synced even if kubelet-owned fields are unchanged.
+	stripSEC := false
+	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) &&
+		m.shouldClearSchedEvalCond(pod.UID) {
+		status.Conditions = slices.DeleteFunc(status.Conditions, func(c v1.PodCondition) bool {
+			if c.Type == v1.SchedulerEvaluationCompleted && c.Reason == v1.PodReasonDeferredPodResize {
+				stripSEC = true
+				return true
+			}
+			return false
+		})
+	}
+
 	// Force a status update if deletion timestamp is set. This is necessary
 	// because if the pod is in the non-running state, the pod worker still
 	// needs to be able to trigger an update and/or deletion.
-	changed, notif := m.updateStatusInternal(logger, pod, status, pod.DeletionTimestamp != nil, false)
+	changed, notif := m.updateStatusInternal(logger, pod, status, pod.DeletionTimestamp != nil || stripSEC, false)
 	notification = notif
 
 	return m.podStatuses[pod.UID].status, changed
@@ -793,6 +899,21 @@ func (m *manager) TerminatePod(logger klog.Logger, pod *v1.Pod) {
 		default:
 			logger.Error(fmt.Errorf("unknown phase: %v", status.Phase), "Unknown phase, programmer error", "pod", klog.KObj(pod), "podUID", pod.UID)
 			status.Phase = v1.PodFailed
+		}
+	}
+
+	if utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) && len(status.VolumeStatuses) > 0 {
+		filtered := status.VolumeStatuses[:0]
+		for _, vs := range status.VolumeStatuses {
+			vs.HostPhase = ""
+			if vs.HealthStatus != nil {
+				filtered = append(filtered, vs)
+			}
+		}
+		if len(filtered) == 0 {
+			status.VolumeStatuses = nil
+		} else {
+			status.VolumeStatuses = filtered
 		}
 	}
 
@@ -1297,7 +1418,7 @@ func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPo
 		return
 	}
 
-	mergedStatus := mergePodStatus(pod, pod.Status, status.status, m.podDeletionSafety.PodCouldHaveRunningContainers(pod))
+	mergedStatus := mergePodStatus(pod, pod.Status, status.status, m.podDeletionSafety.PodCouldHaveRunningContainers(pod), m.getClearSchedEvalCond(uid))
 
 	newPod, patchBytes, unchanged, err := statusutil.PatchPodStatus(ctx, m.kubeClient, pod.Namespace, pod.Name, pod.UID, pod.Status, mergedStatus)
 	logger.V(3).Info("Patch status for pod", "pod", klog.KObj(pod), "podUID", uid, "patch", string(patchBytes))
@@ -1306,6 +1427,7 @@ func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPo
 		logger.Error(err, "Failed to update status for pod", "pod", klog.KObj(pod))
 		return
 	}
+	m.resetClearSchedEvalCond(uid)
 	if unchanged {
 		logger.V(3).Info("Status for pod is up-to-date", "pod", klog.KObj(pod), "statusVersion", status.version)
 	} else {
@@ -1406,6 +1528,13 @@ func (m *manager) needsReconcile(logger klog.Logger, uid types.UID, status v1.Po
 	normalizeStatus(pod, podStatus)
 
 	if isPodStatusByKubeletEqual(podStatus, &status) {
+		if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) &&
+			m.shouldClearSchedEvalCond(uid) &&
+			slices.ContainsFunc(pod.Status.Conditions, func(c v1.PodCondition) bool {
+				return c.Type == v1.SchedulerEvaluationCompleted && c.Reason == v1.PodReasonDeferredPodResize
+			}) {
+			return true
+		}
 		// If the status from the source is the same with the cached status,
 		// reconcile is not needed. Just return.
 		return false
@@ -1424,7 +1553,12 @@ func (m *manager) needsReconcile(logger klog.Logger, uid types.UID, status v1.Po
 // Related issue #15262/PR #15263 to move apiserver to RFC339NANO is closed.
 func normalizeStatus(pod *v1.Pod, status *v1.PodStatus) *v1.PodStatus {
 	bytesPerStatus := kubecontainer.MaxPodTerminationMessageLogLength
-	if containers := len(pod.Spec.Containers) + len(pod.Spec.InitContainers) + len(pod.Spec.EphemeralContainers); containers > 0 {
+	regularContainers := len(pod.Spec.Containers)
+	if utilfeature.DefaultFeatureGate.Enabled(features.DynamicContainers) {
+		// Statuses of containers removed from the spec are still reported, and share the budget.
+		regularContainers = max(regularContainers, len(status.ContainerStatuses))
+	}
+	if containers := regularContainers + len(pod.Spec.InitContainers) + len(pod.Spec.EphemeralContainers); containers > 0 {
 		bytesPerStatus = bytesPerStatus / containers
 	}
 	normalizeTimeStamp := func(t *metav1.Time) {
@@ -1477,16 +1611,28 @@ func normalizeStatus(pod *v1.Pod, status *v1.PodStatus) *v1.PodStatus {
 		}
 	}
 
+	if utilfeature.DefaultFeatureGate.Enabled(features.DynamicNodeLocalEphemeralVolumes) {
+		slices.SortFunc(status.VolumeStatuses, func(a, b v1.PodVolumeStatus) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+	}
+
 	return status
 }
 
 // mergePodStatus merges oldPodStatus and newPodStatus to preserve where pod conditions
 // not owned by kubelet and to ensure terminal phase transition only happens after all
 // running containers have terminated. This method does not modify the old status.
-func mergePodStatus(pod *v1.Pod, oldPodStatus, newPodStatus v1.PodStatus, couldHaveRunningContainers bool) v1.PodStatus {
+func mergePodStatus(pod *v1.Pod, oldPodStatus, newPodStatus v1.PodStatus, couldHaveRunningContainers, dropSEC bool) v1.PodStatus {
 	podConditions := make([]v1.PodCondition, 0, len(oldPodStatus.Conditions)+len(newPodStatus.Conditions))
 
 	for _, c := range oldPodStatus.Conditions {
+		// The kubelet removes SchedulerEvaluationCompleted for deferred resize once the resize is re-evaluated or no longer Deferred.
+		if c.Type == v1.SchedulerEvaluationCompleted && c.Reason == v1.PodReasonDeferredPodResize &&
+			utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScalingSchedulerPreemption) &&
+			dropSEC {
+			continue
+		}
 		if !kubetypes.PodConditionByKubelet(c.Type) {
 			podConditions = append(podConditions, c)
 		}
@@ -1523,8 +1669,8 @@ func mergePodStatus(pod *v1.Pod, oldPodStatus, newPodStatus v1.PodStatus, couldH
 	newPodStatus.ResourceClaimStatuses = oldPodStatus.ResourceClaimStatuses
 	// ExtendedResourceClaimStatus is not owned and not modified by kubelet.
 	newPodStatus.ExtendedResourceClaimStatus = oldPodStatus.ExtendedResourceClaimStatus
-	// NodeAllocatableResourceClaimStatuses is not owned and not modified by kubelet.
-	newPodStatus.NodeAllocatableResourceClaimStatuses = oldPodStatus.NodeAllocatableResourceClaimStatuses
+	// ExtraNodeAllocatableResources is not owned and not modified by kubelet.
+	newPodStatus.ExtraNodeAllocatableResources = oldPodStatus.ExtraNodeAllocatableResources
 
 	// Delay transitioning a pod to a terminal status unless the pod is actually terminal.
 	// The Kubelet should never transition a pod to terminal status that could have running

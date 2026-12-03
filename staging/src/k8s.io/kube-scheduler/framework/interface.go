@@ -443,6 +443,21 @@ type Plugin interface {
 	Name() string
 }
 
+// RelevancePlugin allows a scheduling plugin to declare whether it has been adapted
+// to evaluate pods with a deferred in-place resize. When the
+// InPlacePodVerticalScalingSchedulerPreemption feature is enabled, the framework
+// skips plugins that don't implement this interface or return false from
+// IsRelevantForPodResize when evaluating such pods.
+type RelevancePlugin interface {
+	Plugin
+	// IsRelevantForPodResize reports whether this plugin is adapted to evaluate
+	// pods with a deferred in-place resize. When it returns false, the framework
+	// skips all of its extension points during the scheduling cycle and preemption,
+	// and skips its PreEnqueue check. QueueSort, Sign and EnqueueExtensions are unaffected.
+	// Reserve and Unreserve never run for a pod with a deferred resize, relevant or not.
+	IsRelevantForPodResize() bool
+}
+
 // PreEnqueuePlugin is an interface that must be implemented by "PreEnqueue" plugins.
 // These plugins are called prior to adding Pods to activeQ or backoffQ.
 // Note: an preEnqueue plugin is expected to be lightweight and efficient, so it's not expected to
@@ -602,7 +617,10 @@ type PostFilterPlugin interface {
 }
 
 // PodGroupSchedulingFunc is a function that will be run to check feasibility of a pod group scheduling.
-type PodGroupSchedulingFunc func(ctx context.Context) (*PodGroupAssignments, *Status)
+// Callers should pass a fresh PodGroupCycleState from Handle.NewPodGroupCycleState() (or nil when no
+// pre-populated state is needed) rather than the outer cycle's PodGroupCycleState so inner per-pod
+// plugins do not overwrite state from the initial cycle.
+type PodGroupSchedulingFunc func(ctx context.Context, state PodGroupCycleState) (*PodGroupAssignments, *Status)
 
 // PodGroupPostFilterResult stores information about nominated nodes for a pod group.
 type PodGroupPostFilterResult struct {
@@ -915,6 +933,10 @@ type Handle interface {
 	// It extends SharedLister interface.
 	// Only PodGroupPostFilter extension point can use this.
 	MutableSnapshotSharedLister() MutableSnapshotSharedLister
+
+	// NewPodGroupCycleState returns a fresh, empty PodGroupCycleState that can be populated
+	// and passed to PodGroupSchedulingFunc during PodGroupPostFilter evaluation.
+	NewPodGroupCycleState() PodGroupCycleState
 
 	// IterateOverWaitingPods acquires a read lock and iterates over the WaitingPods map.
 	IterateOverWaitingPods(callback func(WaitingPod))
